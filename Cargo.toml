@@ -2,9 +2,9 @@
 name = "cclint"
 version = "0.1.0"
 edition = "2024"
-description = "A conventional commits linter written in Rust."
+description = "A modular, decentralized suite of Rust tools for Conventional Commits."
 license = "Apache-2.0"
-repository = "https://github.com/invictrae/cclint"
+repository = "https://github.com/invictrae/fscommit"
 readme = "README.md"
 
 [dependencies]

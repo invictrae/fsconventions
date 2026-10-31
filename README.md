@@ -1,4 +1,4 @@
-# cclint
+# fscommit
 
 A modular, decentralized suite of Rust tools for Conventional Commits.
 
