@@ -1,16 +1,19 @@
-[package]
-name = "cclint"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = [
+    "crates/fscommit",
+    "crates/fschangelog",
+    "crates/fsconventions",
+    "crates/fsversion",
+]
+
+[workspace.package]
 edition = "2024"
-description = "A modular, decentralized suite of Rust tools for Conventional Commits."
+rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/invictrae/fscommit"
-readme = "README.md"
 
-[dependencies]
-
-
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 

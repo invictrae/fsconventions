@@ -3,5 +3,17 @@
 version = 4
 
 [[package]]
-name = "cclint"
+name = "fschangelog"
+version = "0.1.0"
+
+[[package]]
+name = "fscommit"
+version = "0.1.0"
+
+[[package]]
+name = "fsconventions"
+version = "0.1.0"
+
+[[package]]
+name = "fsversion"
 version = "0.1.0"
