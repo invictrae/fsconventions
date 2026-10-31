@@ -1,1 +1,223 @@
-const fn main() {}
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use fschangelog::history::{Error as HistoryError, Repository};
+use fschangelog::section;
+use semver::Version;
+
+const HELP: &str = "\
+Render one changelog section from git history.
+
+Usage: fschangelog [OPTIONS]
+
+Options:
+      --version <VERSION>  Render the released section for this version
+  -o, --output <FILE>      Write the same bytes to this file
+      --config <PATH>      Load this config instead of walking up from the cwd
+  -q, --quiet              Suppress non-error diagnostics
+  -v, --verbose            Print extra detail
+      --color <WHEN>       auto, always, or never
+  -h, --help               Print help
+  -V                       Print the tool version
+";
+
+struct Options {
+    version: Option<Version>,
+    output: Option<PathBuf>,
+    config: Option<PathBuf>,
+    quiet: bool,
+}
+
+enum Invocation {
+    Run(Options),
+    Help,
+    Version,
+}
+
+struct CliError {
+    code: u8,
+    message: String,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{}", error.message);
+            ExitCode::from(error.code)
+        }
+    }
+}
+
+fn run() -> Result<u8, CliError> {
+    let options = match parse_args(env::args().skip(1))? {
+        Invocation::Run(options) => options,
+        Invocation::Help => {
+            print!("{HELP}");
+            return Ok(0);
+        }
+        Invocation::Version => {
+            println!("fschangelog {}", env!("CARGO_PKG_VERSION"));
+            return Ok(0);
+        }
+    };
+
+    let cwd = env::current_dir().map_err(|source| CliError {
+        code: 3,
+        message: format!("failed to read the working directory: {source}"),
+    })?;
+    let loaded = fsconventions::load(&cwd, options.config.as_deref())
+        .map_err(|error| config_error(&error))?;
+    let repository = Repository::discover(&cwd).map_err(|error| repository_error(&error))?;
+
+    let rendered = section(
+        &repository,
+        &loaded.config.changelog,
+        &loaded.config.version.tag_template,
+        options.version.as_ref(),
+    )
+    .map_err(|error| section_error(&error))?;
+
+    if !rendered.linked && !options.quiet {
+        eprintln!("note: no usable `origin` remote; links omitted");
+    }
+    if rendered.text.is_empty() {
+        if !options.quiet {
+            eprintln!("note: nothing to render");
+        }
+        return Ok(0);
+    }
+    if let Some(path) = &options.output {
+        fs::write(path, &rendered.text).map_err(|source| CliError {
+            code: 3,
+            message: format!("failed to write `{}`: {source}", path.display()),
+        })?;
+    }
+    print!("{}", rendered.text);
+    Ok(0)
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
+    let mut options = Options {
+        version: None,
+        output: None,
+        config: None,
+        quiet: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Invocation::Help),
+            "-V" => return Ok(Invocation::Version),
+            "--version" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--version requires a value"))?;
+                set_version(&mut options, &value)?;
+            }
+            "-o" | "--output" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--output requires a value"))?;
+                options.output = Some(PathBuf::from(value));
+            }
+            "--config" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--config requires a value"))?;
+                options.config = Some(PathBuf::from(value));
+            }
+            "--color" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--color requires a value"))?;
+                check_color(&value)?;
+            }
+            "-q" | "--quiet" => options.quiet = true,
+            "-v" | "--verbose" => {}
+            _ => {
+                if let Some(value) = arg.strip_prefix("--version=") {
+                    set_version(&mut options, value)?;
+                } else if let Some(value) = arg.strip_prefix("--output=") {
+                    options.output = Some(PathBuf::from(value));
+                } else if let Some(value) = arg.strip_prefix("--config=") {
+                    options.config = Some(PathBuf::from(value));
+                } else if let Some(value) = arg.strip_prefix("--color=") {
+                    check_color(value)?;
+                } else if arg.starts_with('-') {
+                    return Err(invocation_error(format!("unknown option `{arg}`")));
+                } else {
+                    return Err(invocation_error(format!("unexpected argument `{arg}`")));
+                }
+            }
+        }
+    }
+    Ok(Invocation::Run(options))
+}
+
+fn set_version(options: &mut Options, value: &str) -> Result<(), CliError> {
+    if options.version.is_some() {
+        return Err(invocation_error("--version given more than once"));
+    }
+    let version = Version::parse(value)
+        .map_err(|_| invocation_error(format!("`{value}` is not a semantic version")))?;
+    options.version = Some(version);
+    Ok(())
+}
+
+fn check_color(value: &str) -> Result<(), CliError> {
+    if matches!(value, "auto" | "always" | "never") {
+        Ok(())
+    } else {
+        Err(invocation_error(format!(
+            "--color must be auto, always, or never, got `{value}`"
+        )))
+    }
+}
+
+fn config_error(error: &fsconventions::Error) -> CliError {
+    match error {
+        fsconventions::Error::Config { message } => CliError {
+            code: 2,
+            message: message.clone(),
+        },
+        _ => CliError {
+            code: 3,
+            message: error.to_string(),
+        },
+    }
+}
+
+fn repository_error(error: &HistoryError) -> CliError {
+    match error {
+        HistoryError::NotARepository { .. } => CliError {
+            code: 1,
+            message: error.to_string(),
+        },
+        _ => CliError {
+            code: 3,
+            message: error.to_string(),
+        },
+    }
+}
+
+fn section_error(error: &HistoryError) -> CliError {
+    match error {
+        HistoryError::UnknownVersion(_) => CliError {
+            code: 1,
+            message: error.to_string(),
+        },
+        _ => CliError {
+            code: 3,
+            message: error.to_string(),
+        },
+    }
+}
+
+fn invocation_error(message: impl Into<String>) -> CliError {
+    CliError {
+        code: 2,
+        message: message.into(),
+    }
+}
