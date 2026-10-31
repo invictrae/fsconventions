@@ -13,6 +13,14 @@ rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/invictrae/fscommit"
 
+[workspace.dependencies]
+fsconventions = { path = "crates/fsconventions", version = "0.1.0" }
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "0.8.23"
+tempfile = "3.27.0"
+
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
