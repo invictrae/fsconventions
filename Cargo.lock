@@ -43,6 +43,9 @@ version = "0.1.0"
 [[package]]
 name = "fscommit"
 version = "0.1.0"
+dependencies = [
+ "fsconventions",
+]
 
 [[package]]
 name = "fsconventions"
