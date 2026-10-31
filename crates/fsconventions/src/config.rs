@@ -1,0 +1,752 @@
+//! The optional `conventions.toml`: strict parse, defaults, and discovery.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use semver::Version;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::Error;
+
+/// The eleven default commit types.
+pub const DEFAULT_TYPES: [&str; 11] = [
+    "build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test",
+];
+
+const TOP_LEVEL_KEYS: [&str; 3] = ["commit", "changelog", "version"];
+const COMMIT_KEYS: [&str; 8] = [
+    "types",
+    "scopes",
+    "header-length",
+    "body-line-length",
+    "footer-line-length",
+    "allow-empty-scope",
+    "ignore-merge-commits",
+    "ignore-fixup-squash",
+];
+const CHANGELOG_KEYS: [&str; 1] = ["sections"];
+const SECTION_KEYS: [&str; 2] = ["title", "types"];
+const VERSION_KEYS: [&str; 8] = [
+    "tag-template",
+    "first-version",
+    "breaking-pre-1",
+    "write-version",
+    "tag",
+    "commit",
+    "type-bumps",
+    "packages",
+];
+const PACKAGE_KEYS: [&str; 7] = [
+    "name",
+    "path",
+    "manifest",
+    "changelog",
+    "include",
+    "exclude",
+    "files",
+];
+const TARGET_KEYS: [&str; 4] = ["path", "format", "key", "regex"];
+
+/// House-style rules for `fscommit`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CommitConfig {
+    /// Accepted commit types.
+    pub types: Vec<String>,
+    /// Allowed scopes; empty means any non-empty scope.
+    pub scopes: Vec<String>,
+    /// Maximum header length in bytes.
+    pub header_length: usize,
+    /// Maximum body line length in bytes.
+    pub body_line_length: usize,
+    /// Maximum footer line length in bytes.
+    pub footer_line_length: usize,
+    /// Whether `feat(): x` is accepted.
+    pub allow_empty_scope: bool,
+    /// Whether merge commits are skipped by the linter.
+    pub ignore_merge_commits: bool,
+    /// Whether `fixup!`, `squash!` and `amend!` messages are skipped by the linter.
+    pub ignore_fixup_squash: bool,
+}
+
+impl Default for CommitConfig {
+    fn default() -> Self {
+        Self {
+            types: DEFAULT_TYPES
+                .iter()
+                .map(|kind| (*kind).to_owned())
+                .collect(),
+            scopes: Vec::new(),
+            header_length: 100,
+            body_line_length: 100,
+            footer_line_length: 100,
+            allow_empty_scope: false,
+            ignore_merge_commits: true,
+            ignore_fixup_squash: true,
+        }
+    }
+}
+
+/// Changelog configuration, where `sections` replaces the defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ChangelogConfig {
+    /// Declared sections in render order.
+    pub sections: Vec<ChangelogSection>,
+}
+
+/// One changelog section and the commit types it collects.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ChangelogSection {
+    /// Section heading.
+    pub title: String,
+    /// Commit types rendered into this section.
+    pub types: Vec<String>,
+}
+
+/// Release configuration shared by `fschangelog` and `fsversion`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct VersionConfig {
+    /// Tag template with `{package}` and `{version}` placeholders.
+    pub tag_template: String,
+    /// Version emitted by a first release.
+    pub first_version: Version,
+    /// How a breaking change bumps a `0.y.z` version.
+    pub breaking_pre_1: BreakingPre1,
+    /// Whether the version step writes manifests, targets and lockfiles.
+    pub write_version: bool,
+    /// Whether the release tag is created.
+    pub tag: bool,
+    /// Whether the release commit is created.
+    pub commit: bool,
+    /// Per-type bump levels; breaking changes always win.
+    pub type_bumps: BTreeMap<String, TypeBump>,
+    /// Declared packages, in config order.
+    pub packages: Vec<Package>,
+}
+
+impl Default for VersionConfig {
+    fn default() -> Self {
+        Self {
+            tag_template: "v{version}".to_owned(),
+            first_version: Version::new(0, 1, 0),
+            breaking_pre_1: BreakingPre1::Minor,
+            write_version: true,
+            tag: true,
+            commit: true,
+            type_bumps: BTreeMap::new(),
+            packages: Vec::new(),
+        }
+    }
+}
+
+/// The pre-1.0 breaking bump choice.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BreakingPre1 {
+    /// Bump `0.y.z` to `0.(y+1).0`.
+    #[default]
+    Minor,
+    /// Bump `0.y.z` to `1.0.0`.
+    Major,
+}
+
+/// A configured bump level for one commit type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypeBump {
+    /// A minor bump.
+    Minor,
+    /// A patch bump.
+    Patch,
+    /// No bump.
+    None,
+}
+
+/// One independently versioned package.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Package {
+    /// Unique package name.
+    pub name: String,
+    /// Repository-root-relative package directory.
+    pub path: PathBuf,
+    /// Manifest location; inferred when absent.
+    #[serde(default)]
+    pub manifest: Manifest,
+    /// Changelog path; inferred when absent.
+    #[serde(default)]
+    pub changelog: Option<PathBuf>,
+    /// POSIX globs that include files in the package.
+    #[serde(default)]
+    pub include: Vec<String>,
+    /// POSIX globs that exclude files from the package.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// Version targets beyond the manifest.
+    #[serde(default)]
+    pub files: Vec<Target>,
+}
+
+/// Where a package's authoritative `Cargo.toml` or `package.json` lives.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Manifest {
+    /// Infer `Cargo.toml`, then `package.json`.
+    #[default]
+    Auto,
+    /// The package has no manifest and releases from tags alone.
+    Disabled,
+    /// An explicit manifest path.
+    Path(PathBuf),
+}
+
+impl<'de> Deserialize<'de> for Manifest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(if value == "none" {
+            Self::Disabled
+        } else {
+            Self::Path(PathBuf::from(value))
+        })
+    }
+}
+
+/// One extra file that carries the package version.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Target {
+    /// Repository-root-relative file path.
+    pub path: PathBuf,
+    /// How the version is located and rewritten.
+    pub format: TargetFormat,
+    /// Dotted key for TOML and JSON targets.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Regex with exactly one capture group for regex targets.
+    #[serde(default)]
+    pub regex: Option<String>,
+}
+
+/// The supported version-target formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TargetFormat {
+    /// A TOML document addressed by a dotted key.
+    Toml,
+    /// A JSON document addressed by a dotted key.
+    Json,
+    /// A regular expression with one capture group.
+    Regex,
+}
+
+/// The whole `conventions.toml`, with defaults applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Config {
+    /// Linter rules.
+    pub commit: CommitConfig,
+    /// Changelog sections.
+    pub changelog: ChangelogConfig,
+    /// Release policy.
+    pub version: VersionConfig,
+}
+
+/// A loaded config and the repository root its paths resolve against.
+#[derive(Debug, Clone)]
+pub struct LoadedConfig {
+    /// Parsed configuration.
+    pub config: Config,
+    /// Repository root: the git toplevel, or the config file's directory.
+    pub root: PathBuf,
+    /// The file that was read, when one exists.
+    pub path: Option<PathBuf>,
+}
+
+impl Config {
+    /// Parses and validates TOML text.
+    ///
+    /// Missing fields take their defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for TOML syntax errors, unknown sections or
+    /// keys, wrong field types, and invalid commit types, scopes or lengths.
+    pub fn from_toml(text: &str) -> Result<Self, Error> {
+        let table: toml::Table = toml::from_str(text).map_err(|error| Error::Config {
+            message: error.to_string(),
+        })?;
+
+        for key in table.keys() {
+            if !TOP_LEVEL_KEYS.contains(&key.as_str()) {
+                return Err(unknown_section(key));
+            }
+        }
+        if let Some(commit_table) = table_table(&table, "commit")? {
+            reject_unknown(commit_table, &COMMIT_KEYS, "commit")?;
+        }
+        if let Some(changelog_table) = table_table(&table, "changelog")? {
+            reject_unknown(changelog_table, &CHANGELOG_KEYS, "changelog")?;
+            check_sections(changelog_table)?;
+        }
+        let version_table = table_table(&table, "version")?;
+        if let Some(version_table) = version_table {
+            reject_unknown(version_table, &VERSION_KEYS, "version")?;
+            check_packages(version_table)?;
+        }
+
+        let mut config = Self {
+            commit: section(&table, "commit")?,
+            changelog: section(&table, "changelog")?,
+            version: section(&table, "version")?,
+        };
+        if !version_table.is_some_and(|table| table.contains_key("tag-template"))
+            && config.version.packages.len() > 1
+        {
+            "{package}-v{version}".clone_into(&mut config.version.tag_template);
+        }
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), Error> {
+        let mut seen = HashSet::new();
+        for (index, kind) in self.commit.types.iter().enumerate() {
+            if kind.is_empty() || !kind.chars().all(|character| character.is_ascii_lowercase()) {
+                return Err(config_error(format!(
+                    "commit.types[{index}]: `{kind}` must be one or more lowercase ASCII letters"
+                )));
+            }
+            if !seen.insert(kind) {
+                return Err(config_error(format!(
+                    "commit.types[{index}]: `{kind}` is duplicated"
+                )));
+            }
+        }
+        for (index, scope) in self.commit.scopes.iter().enumerate() {
+            if scope.is_empty()
+                || scope
+                    .chars()
+                    .any(|character| character.is_whitespace() || matches!(character, '(' | ')'))
+            {
+                return Err(config_error(format!(
+                    "commit.scopes[{index}]: `{scope}` must be a non-empty token without whitespace or parentheses"
+                )));
+            }
+        }
+        for (key, length) in [
+            ("header-length", self.commit.header_length),
+            ("body-line-length", self.commit.body_line_length),
+            ("footer-line-length", self.commit.footer_line_length),
+        ] {
+            if length == 0 {
+                return Err(config_error(format!("commit.{key}: must be at least 1")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Loads the config for a working directory.
+///
+/// With `explicit`, that file is loaded and must exist and sit inside the
+/// worktree. Otherwise each directory from `cwd` up to the git toplevel is
+/// searched, nearest first; outside a worktree only `cwd` is searched.
+///
+/// # Errors
+///
+/// Returns [`Error::Config`] for a missing or out-of-worktree `--config` and
+/// for an invalid config file, and [`Error::Io`] when a file cannot be read.
+pub fn load(cwd: &Path, explicit: Option<&Path>) -> Result<LoadedConfig, Error> {
+    let root = worktree_root(cwd);
+    if let Some(explicit) = explicit {
+        let candidate = if explicit.is_absolute() {
+            explicit.to_path_buf()
+        } else {
+            cwd.join(explicit)
+        };
+        if !candidate.is_file() {
+            return Err(config_error(format!(
+                "config file `{}` does not exist",
+                candidate.display()
+            )));
+        }
+        let canonical = fs::canonicalize(&candidate).map_err(|source| Error::Io {
+            path: candidate,
+            source,
+        })?;
+        if let Some(root) = &root {
+            let canonical_root = fs::canonicalize(root).map_err(|source| Error::Io {
+                path: root.clone(),
+                source,
+            })?;
+            if !canonical.starts_with(&canonical_root) {
+                return Err(config_error(format!(
+                    "config file `{}` is outside the worktree `{}`",
+                    canonical.display(),
+                    canonical_root.display()
+                )));
+            }
+        }
+        let config_root = root.unwrap_or_else(|| parent_or(&canonical, cwd));
+        return read(canonical, config_root);
+    }
+
+    let found = discover(cwd, root.as_deref());
+    let config_root = root.unwrap_or_else(|| {
+        found
+            .as_deref()
+            .map_or_else(|| cwd.to_path_buf(), |path| parent_or(path, cwd))
+    });
+    match found {
+        Some(path) => read(path, config_root),
+        None => Ok(LoadedConfig {
+            config: Config::default(),
+            root: config_root,
+            path: None,
+        }),
+    }
+}
+
+/// The nearest ancestor of `start` that contains a `.git` entry.
+#[must_use]
+pub fn worktree_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|directory| directory.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+fn read(path: PathBuf, root: PathBuf) -> Result<LoadedConfig, Error> {
+    let text = fs::read_to_string(&path).map_err(|source| Error::Io {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(LoadedConfig {
+        config: Config::from_toml(&text)?,
+        root,
+        path: Some(path),
+    })
+}
+
+fn discover(cwd: &Path, root: Option<&Path>) -> Option<PathBuf> {
+    let mut directory = Some(cwd);
+    while let Some(current) = directory {
+        let candidate = current.join("conventions.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if root.is_none() || root == Some(current) {
+            break;
+        }
+        directory = current.parent();
+    }
+    None
+}
+
+fn parent_or(path: &Path, fallback: &Path) -> PathBuf {
+    path.parent()
+        .map_or_else(|| fallback.to_path_buf(), Path::to_path_buf)
+}
+
+fn table_table<'a>(table: &'a toml::Table, name: &str) -> Result<Option<&'a toml::Table>, Error> {
+    table.get(name).map_or(Ok(None), |value| {
+        value
+            .as_table()
+            .map(Some)
+            .ok_or_else(|| config_error(format!("{name}: expected a table")))
+    })
+}
+
+fn check_sections(changelog: &toml::Table) -> Result<(), Error> {
+    let Some(sections) = changelog.get("sections").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for (index, section) in sections.iter().enumerate() {
+        if let Some(table) = section.as_table() {
+            reject_unknown(
+                table,
+                &SECTION_KEYS,
+                &format!("changelog.sections[{index}]"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn check_packages(version: &toml::Table) -> Result<(), Error> {
+    let Some(packages) = version.get("packages").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for (index, package) in packages.iter().enumerate() {
+        let Some(table) = package.as_table() else {
+            continue;
+        };
+        let prefix = format!("version.packages[{index}]");
+        reject_unknown(table, &PACKAGE_KEYS, &prefix)?;
+        let Some(files) = table.get("files").and_then(toml::Value::as_array) else {
+            continue;
+        };
+        for (file_index, file) in files.iter().enumerate() {
+            if let Some(file) = file.as_table() {
+                reject_unknown(file, &TARGET_KEYS, &format!("{prefix}.files[{file_index}]"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_unknown(table: &toml::Table, allowed: &[&str], prefix: &str) -> Result<(), Error> {
+    for key in table.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(config_error(format!("unknown key `{prefix}.{key}`")));
+        }
+    }
+    Ok(())
+}
+
+fn section<T>(table: &toml::Table, name: &str) -> Result<T, Error>
+where
+    T: DeserializeOwned + Default,
+{
+    table.get(name).map_or_else(
+        || Ok(T::default()),
+        |value| {
+            value
+                .clone()
+                .try_into()
+                .map_err(|error: toml::de::Error| config_error(format!("{name}: {error}")))
+        },
+    )
+}
+
+fn unknown_section(key: &str) -> Error {
+    config_error(format!("unknown section `{key}`"))
+}
+
+const fn config_error(message: String) -> Error {
+    Error::Config { message }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<Config, Error> {
+        Config::from_toml(text)
+    }
+
+    #[test]
+    fn defaults_match_the_house_style() {
+        let config = parse("").unwrap();
+        assert_eq!(config.commit.types.len(), 11);
+        assert_eq!(config.commit.header_length, 100);
+        assert_eq!(config.commit.body_line_length, 100);
+        assert_eq!(config.commit.footer_line_length, 100);
+        assert!(!config.commit.allow_empty_scope);
+        assert!(config.commit.ignore_merge_commits);
+        assert!(config.commit.ignore_fixup_squash);
+        assert_eq!(config.version.tag_template, "v{version}");
+        assert_eq!(config.version.first_version.to_string(), "0.1.0");
+        assert_eq!(config.version.breaking_pre_1, BreakingPre1::Minor);
+    }
+
+    #[test]
+    fn commit_section_overrides_defaults() {
+        let config = parse(
+            r#"
+[commit]
+types = ["feat", "fix"]
+scopes = ["api", "web"]
+header-length = 72
+body-line-length = 80
+footer-line-length = 90
+allow-empty-scope = true
+ignore-merge-commits = false
+ignore-fixup-squash = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.commit.types, ["feat", "fix"]);
+        assert_eq!(config.commit.scopes, ["api", "web"]);
+        assert_eq!(config.commit.header_length, 72);
+        assert_eq!(config.commit.body_line_length, 80);
+        assert_eq!(config.commit.footer_line_length, 90);
+        assert!(config.commit.allow_empty_scope);
+        assert!(!config.commit.ignore_merge_commits);
+        assert!(!config.commit.ignore_fixup_squash);
+    }
+
+    #[test]
+    fn unknown_section_names_the_path() {
+        let error = parse("[commitz]\n").unwrap_err().to_string();
+        assert!(error.contains("commitz"), "{error}");
+    }
+
+    #[test]
+    fn unknown_commit_key_names_the_path() {
+        let error = parse("[commit]\nheader-lenght = 72\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("commit.header-lenght"), "{error}");
+    }
+
+    #[test]
+    fn unknown_version_package_key_names_the_path() {
+        let error = parse("[[version.packages]]\nname = \"api\"\npath = \"api\"\nnope = 1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version.packages[0].nope"), "{error}");
+    }
+
+    #[test]
+    fn wrong_field_type_names_the_section() {
+        let error = parse("[commit]\nheader-length = \"long\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("commit"), "{error}");
+    }
+
+    #[test]
+    fn invalid_types_and_scopes_are_rejected() {
+        assert!(parse("[commit]\ntypes = [\"Feat\"]\n").is_err());
+        assert!(parse("[commit]\ntypes = [\"feat\", \"feat\"]\n").is_err());
+        assert!(parse("[commit]\nscopes = [\"a b\"]\n").is_err());
+        assert!(parse("[commit]\nscopes = [\"a(b)\"]\n").is_err());
+        assert!(parse("[commit]\nscopes = [\"\"]\n").is_err());
+        assert!(parse("[commit]\nheader-length = 0\n").is_err());
+    }
+
+    #[test]
+    fn monorepo_defaults_to_package_tag_template() {
+        let config = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages]]
+name = "web"
+path = "web"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.version.tag_template, "{package}-v{version}");
+    }
+
+    #[test]
+    fn changelog_sections_and_targets_parse() {
+        let config = parse(
+            r#"
+[[changelog.sections]]
+title = "Added"
+types = ["feat"]
+
+[version.type-bumps]
+docs = "patch"
+
+[[version.packages]]
+name = "api"
+path = "crates/api"
+manifest = "none"
+
+[[version.packages.files]]
+path = "crates/api/src/version.rs"
+format = "regex"
+regex = "VERSION: &str = \"([0-9.]+)\""
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.changelog.sections[0].title, "Added");
+        assert_eq!(
+            config.version.type_bumps.get("docs"),
+            Some(&TypeBump::Patch)
+        );
+        assert_eq!(config.version.packages[0].manifest, Manifest::Disabled);
+        assert_eq!(
+            config.version.packages[0].files[0].format,
+            TargetFormat::Regex
+        );
+    }
+
+    #[test]
+    fn discovery_prefers_the_nearest_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("sub/deep")).unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            "[commit]\nheader-length = 70\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("sub/conventions.toml"),
+            "[commit]\nheader-length = 60\n",
+        )
+        .unwrap();
+
+        let nearest = load(&root.join("sub/deep"), None).unwrap();
+        assert_eq!(nearest.config.commit.header_length, 60);
+        assert_eq!(nearest.root, root);
+
+        let top = load(root, None).unwrap();
+        assert_eq!(top.config.commit.header_length, 70);
+    }
+
+    #[test]
+    fn outside_a_worktree_only_the_working_directory_is_searched() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("parent/child")).unwrap();
+        fs::write(
+            root.join("parent/conventions.toml"),
+            "[commit]\nheader-length = 60\n",
+        )
+        .unwrap();
+
+        let loaded = load(&root.join("parent/child"), None).unwrap();
+        assert!(loaded.path.is_none());
+        assert_eq!(loaded.config.commit.header_length, 100);
+    }
+
+    #[test]
+    fn explicit_config_inside_a_worktree_is_used() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("sub")).unwrap();
+        fs::write(root.join("custom.toml"), "[commit]\nheader-length = 50\n").unwrap();
+
+        let loaded = load(&root.join("sub"), Some(Path::new("../custom.toml"))).unwrap();
+        assert_eq!(loaded.config.commit.header_length, 50);
+        assert_eq!(loaded.root, root);
+    }
+
+    #[test]
+    fn explicit_config_outside_the_worktree_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("repo/.git")).unwrap();
+        fs::write(root.join("outside.toml"), "[commit]\nheader-length = 50\n").unwrap();
+
+        let error = load(&root.join("repo"), Some(Path::new("../outside.toml")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside the worktree"), "{error}");
+    }
+
+    #[test]
+    fn missing_explicit_config_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let error = load(temp.path(), Some(Path::new("nope.toml")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not exist"), "{error}");
+    }
+}
