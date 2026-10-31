@@ -1,0 +1,48 @@
+name: Publish
+
+on:
+  push:
+    tags: ['*-v*']
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve crate and version from tag
+        id: tag
+        shell: bash
+        run: |
+          crate="${GITHUB_REF_NAME%-v*}"
+          version="${GITHUB_REF_NAME##*-v}"
+          declared=$(cargo metadata --format-version 1 --no-deps |
+            jq -r --arg crate "$crate" '.packages[].name | select(. == $crate)')
+          if [ "$declared" != "$crate" ]; then
+            echo "tag $GITHUB_REF_NAME names no crate of this workspace" >&2
+            exit 1
+          fi
+          echo "crate=$crate" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Require the manifest version to match the tag
+        shell: bash
+        env:
+          CRATE: ${{ steps.tag.outputs.crate }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          actual=$(cargo metadata --format-version 1 --no-deps |
+            jq -r --arg crate "$CRATE" '.packages[] | select(.name == $crate) | .version')
+          if [ "$actual" != "$VERSION" ]; then
+            echo "$CRATE is $actual but tag says $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Publish
+        run: cargo publish -p "${{ steps.tag.outputs.crate }}"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
