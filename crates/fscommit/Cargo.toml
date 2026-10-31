@@ -11,7 +11,12 @@ repository.workspace = true
 fsconventions.workspace = true
 
 [dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "commit_latency"
+harness = false
