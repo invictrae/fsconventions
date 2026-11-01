@@ -206,10 +206,7 @@ impl Repository {
                 dirty = true;
                 continue;
             };
-            let actual =
-                gix::objs::compute_hash(self.inner.object_hash(), gix::objs::Kind::Blob, &data)
-                    .map_err(|error| Error::Git(error.to_string()))?;
-            if actual != expected {
+            if !matches_blob(self.inner.object_hash(), &expected, &data)? {
                 dirty = true;
             }
         }
@@ -318,6 +315,30 @@ fn collect_tree(
         }
     }
     Ok(())
+}
+
+/// Returns whether `data` is the blob `expected`, or differs only by CRLF line endings.
+fn matches_blob(
+    hash_kind: gix::hash::Kind,
+    expected: &gix::ObjectId,
+    data: &[u8],
+) -> Result<bool, Error> {
+    let hash = gix::objs::compute_hash(hash_kind, gix::objs::Kind::Blob, data)
+        .map_err(|error| Error::Git(error.to_string()))?;
+    if hash == *expected || !data.contains(&b'\r') {
+        return Ok(hash == *expected);
+    }
+    // shortcut: a CRLF-only difference means an autocrlf checkout, upgrade with gix's filter pipeline if custom filters matter
+    let mut normalized = Vec::with_capacity(data.len());
+    for (index, byte) in data.iter().enumerate() {
+        if *byte == b'\r' && data.get(index.saturating_add(1)) == Some(&b'\n') {
+            continue;
+        }
+        normalized.push(*byte);
+    }
+    let hash = gix::objs::compute_hash(hash_kind, gix::objs::Kind::Blob, &normalized)
+        .map_err(|error| Error::Git(error.to_string()))?;
+    Ok(hash == *expected)
 }
 
 /// Reads a worktree entry as a git blob, or `None` when the file has disappeared.
