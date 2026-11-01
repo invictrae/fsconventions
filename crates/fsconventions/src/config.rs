@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use semver::Version;
 use serde::Deserialize;
@@ -348,7 +348,40 @@ impl Config {
                 return Err(config_error(format!("commit.{key}: must be at least 1")));
             }
         }
-        self.validate_sections()
+        self.validate_sections()?;
+        self.validate_packages()
+    }
+
+    fn validate_packages(&self) -> Result<(), Error> {
+        let mut names = HashSet::new();
+        let mut paths: Vec<(usize, &Path)> = Vec::new();
+        for (index, package) in self.version.packages.iter().enumerate() {
+            if !names.insert(package.name.as_str()) {
+                return Err(config_error(format!(
+                    "version.packages[{index}].name: `{}` is duplicated",
+                    package.name
+                )));
+            }
+            let label = format!("version.packages[{index}].path");
+            check_relative(&package.path, &label)?;
+            for (previous_index, previous) in &paths {
+                if *previous == package.path.as_path() {
+                    return Err(config_error(format!(
+                        "{label}: `{}` duplicates version.packages[{previous_index}].path",
+                        package.path.display()
+                    )));
+                }
+                if previous.starts_with(&package.path) || package.path.starts_with(previous) {
+                    return Err(config_error(format!(
+                        "{label}: `{}` is nested inside `{}`",
+                        package.path.display(),
+                        previous.display()
+                    )));
+                }
+            }
+            paths.push((index, package.path.as_path()));
+        }
+        Ok(())
     }
 
     fn validate_sections(&self) -> Result<(), Error> {
@@ -546,6 +579,18 @@ where
     )
 }
 
+fn check_relative(path: &Path, label: &str) -> Result<(), Error> {
+    for component in path.components() {
+        if !matches!(component, Component::Normal(_) | Component::CurDir) {
+            return Err(config_error(format!(
+                "{label}: `{}` must be a relative path inside the repository",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn unknown_section(key: &str) -> Error {
     config_error(format!("unknown section `{key}`"))
 }
@@ -675,6 +720,76 @@ types = ["feat"]
         .to_string();
         assert!(error.contains("changelog.sections[1].types[0]"), "{error}");
         assert!(error.contains("feat"), "{error}");
+    }
+
+    #[test]
+    fn escaping_package_paths_name_the_path() {
+        for path in ["../api", "/api"] {
+            let error = parse(&format!(
+                "[[version.packages]]\nname = \"api\"\npath = \"{path}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("version.packages[0].path"), "{error}");
+            assert!(error.contains(path), "{error}");
+        }
+    }
+
+    #[test]
+    fn duplicate_package_names_are_rejected() {
+        let error = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "a"
+
+[[version.packages]]
+name = "api"
+path = "b"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("version.packages[1].name"), "{error}");
+        assert!(error.contains("api"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_and_nested_package_paths_are_rejected() {
+        let duplicate = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages]]
+name = "web"
+path = "crates/api"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            duplicate.contains("version.packages[1].path"),
+            "{duplicate}"
+        );
+        assert!(duplicate.contains("crates/api"), "{duplicate}");
+
+        let nested = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "crates"
+
+[[version.packages]]
+name = "web"
+path = "crates/web"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(nested.contains("version.packages[1].path"), "{nested}");
+        assert!(nested.contains("crates/web"), "{nested}");
     }
 
     #[test]
