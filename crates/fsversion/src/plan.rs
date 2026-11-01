@@ -13,8 +13,30 @@ use crate::Error;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Step {
-    /// Write the package version targets.
+    /// Write the package version targets and lockfiles.
     Version,
+    /// Insert the released section into the package changelog.
+    Changelog,
+}
+
+impl Step {
+    /// Returns the canonical step name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Changelog => "changelog",
+        }
+    }
+}
+
+/// The steps and write policy of one invocation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Request {
+    /// Whether every write is suppressed.
+    pub dry_run: bool,
+    /// Whether the changelog step runs.
+    pub changelog: bool,
 }
 
 /// A dependent whose requirement the next version would break.
@@ -59,6 +81,12 @@ pub struct Plan {
     /// Every commit considered and what it did.
     #[serde(skip)]
     pub analysis: Analysis,
+    /// The tag naming the current version, when one exists.
+    #[serde(skip)]
+    pub current_tag: Option<String>,
+    /// The UTC date the release writes, fixed for this run.
+    #[serde(skip)]
+    pub date: String,
 }
 
 impl Plan {
@@ -103,7 +131,7 @@ pub fn plan(
     repository: &Repository,
     loaded: &LoadedConfig,
     package: &ResolvedPackage,
-    dry_run: bool,
+    request: Request,
 ) -> Result<Plan, Error> {
     let config = &loaded.config;
     let template = TagTemplate::compile(&config.version.tag_template, &package.name)
@@ -133,6 +161,7 @@ pub fn plan(
     let analysis = analyze(&commits, config);
 
     let current = greatest.map(|greatest| greatest.version.clone());
+    let current_tag = greatest.map(|greatest| greatest.tag.clone());
     let bump = analysis.bump;
     let next = match (&current, bump) {
         (_, Bump::None) => None,
@@ -140,14 +169,19 @@ pub fn plan(
         (None, _) => Some(config.version.first_version.clone()),
     };
     let tag = next.as_ref().map(|next| template.format(next));
-    let steps = if next.is_some() && config.version.write_version {
-        vec![Step::Version]
-    } else {
-        Vec::new()
-    };
+    let mut steps = Vec::new();
+    if next.is_some() {
+        if config.version.write_version {
+            steps.push(Step::Version);
+        }
+        if request.changelog {
+            steps.push(Step::Changelog);
+        }
+    }
     let clean = repository
         .is_clean()
         .map_err(|error| history_error(&error))?;
+    let date = utc_date()?;
 
     Ok(Plan {
         package: package.name.clone(),
@@ -156,12 +190,26 @@ pub fn plan(
         bump,
         tag,
         commits: analysis.commits,
-        dry_run,
+        dry_run: request.dry_run,
         clean,
         steps,
         dependents: Vec::new(),
         analysis,
+        current_tag,
+        date,
     })
+}
+
+fn utc_date() -> Result<String, Error> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| Error::Environment(format!("system clock is before 1970: {error}")))?
+        .as_secs();
+    let seconds = i64::try_from(seconds)
+        .map_err(|_| Error::Environment("system clock is out of range".to_owned()))?;
+    gix::date::Time { seconds, offset: 0 }
+        .format(gix::date::time::format::SHORT)
+        .map_err(|error| Error::Environment(format!("failed to format the release date: {error}")))
 }
 
 fn analyze(commits: &[Commit], config: &Config) -> Analysis {

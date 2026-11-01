@@ -1,10 +1,12 @@
 //! Plans and applies the release of one package.
 
+pub mod apply;
 pub mod plan;
 
-pub use plan::{Dependent, Plan, Step, plan};
+pub use apply::{Failure, apply};
+pub use plan::{Dependent, Plan, Request, Step, plan};
 
-/// Errors produced while planning a release.
+/// Errors produced while planning or applying a release.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {

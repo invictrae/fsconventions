@@ -5,6 +5,7 @@ use std::path::Path;
 
 use fschangelog::Repository;
 use fsconventions::{Bump, Config, LoadedConfig, ResolvedPackage};
+use fsversion::Request;
 use fsversion::plan;
 use semver::Version;
 
@@ -38,7 +39,13 @@ fn uses_the_greatest_reachable_tag_version() {
     let loaded = loaded(fixture.path(), "").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.current, Some(Version::parse("1.0.0").unwrap()));
     assert_eq!(plan.bump, Bump::Patch);
@@ -61,7 +68,13 @@ fn a_reachable_unparsable_tag_fails_naming_it() {
     let loaded = loaded(fixture.path(), "").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let error = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap_err();
+    let error = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.code(), 1);
     assert!(error.to_string().contains("v1.2.x"));
 }
@@ -76,7 +89,13 @@ fn equal_precedence_duplicates_fail_naming_both_tags() {
     let loaded = loaded(fixture.path(), "").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let error = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap_err();
+    let error = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap_err();
     assert_eq!(error.code(), 1);
     let message = error.to_string();
     assert!(message.contains("v1.2.3+build.1"));
@@ -91,7 +110,13 @@ fn a_first_release_emits_the_configured_version() {
     let loaded = loaded(fixture.path(), "[version]\nfirst-version = \"2.0.0\"\n").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.current, None);
     assert_eq!(plan.next, Some(Version::parse("2.0.0").unwrap()));
@@ -110,7 +135,13 @@ fn no_releasable_commits_is_a_successful_noop() {
     let loaded = loaded(fixture.path(), "").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.next, None);
     assert_eq!(plan.bump, Bump::None);
@@ -127,7 +158,13 @@ fn a_tagless_repository_without_releasable_commits_is_a_noop() {
     let loaded = loaded(fixture.path(), "").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.current, None);
     assert_eq!(plan.next, None);
@@ -151,7 +188,13 @@ fn a_revert_cancels_its_target() {
     let loaded = loaded(fixture.path(), "").unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.next, None);
     assert_eq!(plan.bump, Bump::None);
@@ -171,7 +214,13 @@ fn configured_type_bumps_apply() {
     .unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.next, Some(Version::parse("1.1.0").unwrap()));
     assert_eq!(plan.bump, Bump::Minor);
@@ -226,7 +275,13 @@ path = "crates/web"
     .unwrap();
     let packages = packages(&loaded).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
-    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+    let plan = plan(
+        &repository,
+        &loaded,
+        packages.first().unwrap(),
+        Request::default(),
+    )
+    .unwrap();
 
     assert_eq!(plan.package, "api");
     assert_eq!(plan.current, Some(Version::parse("1.0.0").unwrap()));

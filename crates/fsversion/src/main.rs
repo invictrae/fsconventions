@@ -13,6 +13,7 @@ Usage: fsversion [OPTIONS]
 
 Options:
       --package <NAME>     Release this package when several are declared
+      --changelog          Insert the released section into the package changelog
       --dry-run            Run every check and write nothing
       --json               Print one JSON object instead of the plan line
       --config <PATH>      Load this config instead of walking up from the cwd
@@ -29,13 +30,20 @@ enum Format {
     Json,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diagnostics {
+    Quiet,
+    Normal,
+    Verbose,
+}
+
 struct Options {
     package: Option<String>,
+    changelog: bool,
     dry_run: bool,
     format: Format,
     config: Option<PathBuf>,
-    quiet: bool,
-    verbose: bool,
+    diagnostics: Diagnostics,
 }
 
 enum Invocation {
@@ -81,28 +89,64 @@ fn run() -> Result<u8, CliError> {
     let packages = loaded.packages().map_err(|error| config_error(&error))?;
     let package = select_package(&packages, options.package.as_deref())?;
     let repository = Repository::discover(&cwd).map_err(|error| repository_error(&error))?;
-    let plan = plan(&repository, &loaded, package, options.dry_run).map_err(|error| CliError {
+    let plan = plan(
+        &repository,
+        &loaded,
+        package,
+        fsversion::Request {
+            dry_run: options.dry_run,
+            changelog: options.changelog,
+        },
+    )
+    .map_err(|error| CliError {
         code: error.code(),
         message: error.to_string(),
     })?;
 
-    if options.format == Format::Json {
-        let json = serde_json::to_string(&plan).map_err(|error| CliError {
-            code: 3,
-            message: format!("failed to serialize the plan: {error}"),
-        })?;
-        println!("{json}");
-    } else {
+    if options.format == Format::Line {
         println!("{}", plan.rendered_line());
     }
-    if !options.quiet {
-        if options.verbose {
-            explain(&plan);
-        } else {
-            report_unmatched(&plan);
+    if options.diagnostics == Diagnostics::Verbose {
+        explain(&plan);
+    } else if options.diagnostics == Diagnostics::Normal {
+        report_unmatched(&plan);
+    }
+    if plan.next.is_none() {
+        if options.format == Format::Json {
+            print_json(&plan)?;
         }
+        return Ok(0);
+    }
+    let mut reporter = |line: &str| {
+        if options.diagnostics != Diagnostics::Quiet {
+            eprintln!("{line}");
+        }
+    };
+    fsversion::apply(
+        &repository,
+        &loaded,
+        package,
+        &plan,
+        options.diagnostics == Diagnostics::Verbose,
+        &mut reporter,
+    )
+    .map_err(|failure| CliError {
+        code: failure.code(),
+        message: failure.message(),
+    })?;
+    if options.format == Format::Json {
+        print_json(&plan)?;
     }
     Ok(0)
+}
+
+fn print_json(plan: &Plan) -> Result<(), CliError> {
+    let json = serde_json::to_string(plan).map_err(|error| CliError {
+        code: 3,
+        message: format!("failed to serialize the plan: {error}"),
+    })?;
+    println!("{json}");
+    Ok(())
 }
 
 fn report_unmatched(plan: &Plan) {
@@ -171,11 +215,11 @@ fn select_package<'a>(
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
     let mut options = Options {
         package: None,
+        changelog: false,
         dry_run: false,
         format: Format::Line,
         config: None,
-        quiet: false,
-        verbose: false,
+        diagnostics: Diagnostics::Normal,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -199,10 +243,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
                     .ok_or_else(|| invocation_error("--color requires a value"))?;
                 check_color(&value)?;
             }
+            "--changelog" => options.changelog = true,
             "--dry-run" => options.dry_run = true,
             "--json" => options.format = Format::Json,
-            "-q" | "--quiet" => options.quiet = true,
-            "-v" | "--verbose" => options.verbose = true,
+            "-q" | "--quiet" => options.diagnostics = Diagnostics::Quiet,
+            "-v" | "--verbose" => options.diagnostics = Diagnostics::Verbose,
             _ => {
                 if let Some(value) = arg.strip_prefix("--package=") {
                     options.package = Some(value.to_owned());

@@ -215,3 +215,81 @@ fn failures_emit_no_json() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(stdout(&output), "");
 }
+
+#[test]
+fn changelog_adds_a_step_and_dry_run_reports_each_write() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+                ),
+                ("src/lib.rs", "pub fn a() {}\n"),
+            ],
+        )
+        .unwrap();
+    fixture.tag("v1.0.0", 1).unwrap();
+    fixture
+        .commit_files(
+            "feat: grow\n",
+            2,
+            &[("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
+        )
+        .unwrap();
+
+    let output = run(fixture.path(), &["--changelog", "--dry-run", "--json"]).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["steps"], serde_json::json!(["version", "changelog"]));
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("would write Cargo.toml"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("would write CHANGELOG.md"),
+        "{diagnostics}"
+    );
+    assert!(
+        fs::read_to_string(fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\"")
+    );
+    assert!(!fixture.path().join("CHANGELOG.md").exists());
+}
+
+#[test]
+fn an_apply_failure_emits_no_json() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[("api/src/lib.rs", "pub fn api() {}\n")],
+        )
+        .unwrap();
+    fixture.tag("v1.0.0", 1).unwrap();
+    fixture
+        .commit_files(
+            "feat(api): grow\n",
+            2,
+            &[("api/src/lib.rs", "pub fn api() {}\npub fn grow() {}\n")],
+        )
+        .unwrap();
+    fs::write(
+        fixture.path().join("conventions.toml"),
+        "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--json"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
+    assert!(stderr(&output).contains("api/Cargo.toml"));
+}

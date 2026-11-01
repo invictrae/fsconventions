@@ -1,0 +1,1055 @@
+//! Applies the version and changelog steps of the release transaction.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+
+use fschangelog::Repository;
+use fsconventions::{LoadedConfig, Manifest, ResolvedPackage, TargetFormat};
+use regex::Regex;
+use semver::Version;
+use toml_edit::{DocumentMut, Item, Table};
+
+use crate::Error;
+use crate::plan::{Plan, Step};
+
+/// Reports one progress or note line.
+pub type Reporter<'a> = &'a mut dyn FnMut(&str);
+
+/// A failed release step and what the run had already done.
+#[derive(Debug)]
+pub struct Failure {
+    /// The failure that stopped the transaction.
+    pub error: Error,
+    /// Steps that completed before the failure.
+    pub completed: Vec<Step>,
+    /// Steps that did not complete, starting with the failing one.
+    pub remaining: Vec<Step>,
+}
+
+impl Failure {
+    /// Returns the process exit code for this failure.
+    #[must_use]
+    pub const fn code(&self) -> u8 {
+        self.error.code()
+    }
+
+    /// Returns the error and the completed and remaining steps.
+    #[must_use]
+    pub fn message(&self) -> String {
+        let mut message = self.error.to_string();
+        if !self.completed.is_empty() || !self.remaining.is_empty() {
+            message.push_str("\nnote: completed steps: ");
+            message.push_str(&step_names(&self.completed));
+            message.push_str("; remaining: ");
+            message.push_str(&step_names(&self.remaining));
+        }
+        message
+    }
+}
+
+fn step_names(steps: &[Step]) -> String {
+    if steps.is_empty() {
+        return "none".to_owned();
+    }
+    steps
+        .iter()
+        .map(|step| step.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The standard header a created changelog starts with.
+const HEADER: &str = "\
+# Changelog
+
+All notable changes to this package are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ecosystem {
+    Cargo,
+    Npm,
+}
+
+#[derive(Debug, Clone)]
+struct TargetFile {
+    path: PathBuf,
+    relative: PathBuf,
+    format: TargetFormat,
+    key: Option<String>,
+    regex: Option<String>,
+    ecosystem: Option<Ecosystem>,
+}
+
+struct Resolved {
+    targets: Vec<TargetFile>,
+    cargo_name: Option<String>,
+    cargo_manifest: bool,
+    cargo_lock: Option<PathBuf>,
+    npm_locks: Vec<PathBuf>,
+    npm_lock_dir: Option<PathBuf>,
+    manifest_dir: Option<PathBuf>,
+}
+
+struct ChangelogPlan {
+    path: PathBuf,
+    relative: PathBuf,
+    existing: Option<String>,
+    fragment: String,
+    linked: bool,
+}
+
+struct Validated {
+    resolved: Resolved,
+    changelog: Option<ChangelogPlan>,
+}
+
+struct Context<'a> {
+    root: &'a Path,
+    plan: &'a Plan,
+    verbose: bool,
+}
+
+/// Runs the planned steps, writing every file through a sibling temporary file.
+///
+/// Every precondition runs before the first write. On failure, the returned
+/// [`Failure`] names the steps that completed and those that remain.
+///
+/// # Errors
+///
+/// Returns a [`Failure`] for a validation failure before any write or for the
+/// failing step, leaving earlier writes in place.
+pub fn apply(
+    repository: &Repository,
+    loaded: &LoadedConfig,
+    package: &ResolvedPackage,
+    plan: &Plan,
+    verbose: bool,
+    report: Reporter<'_>,
+) -> Result<(), Failure> {
+    let mut remaining = plan.steps.clone();
+    let validated = validate(repository, loaded, package, plan).map_err(|error| Failure {
+        error,
+        completed: Vec::new(),
+        remaining: remaining.clone(),
+    })?;
+    let context = Context {
+        root: &loaded.root,
+        plan,
+        verbose,
+    };
+    let mut completed = Vec::new();
+    while let Some(step) = remaining.first().copied() {
+        let outcome = match step {
+            Step::Version => run_version(&validated.resolved, loaded, &context, report),
+            Step::Changelog => run_changelog(validated.changelog.as_ref(), &context, report),
+        };
+        match outcome {
+            Ok(()) => {
+                completed.push(step);
+                remaining.remove(0);
+            }
+            Err(error) => {
+                return Err(Failure {
+                    error,
+                    completed,
+                    remaining,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate(
+    repository: &Repository,
+    loaded: &LoadedConfig,
+    package: &ResolvedPackage,
+    plan: &Plan,
+) -> Result<Validated, Error> {
+    let Some(next) = plan.next.as_ref() else {
+        return Err(Error::Repository(format!(
+            "{}: nothing to release",
+            package.name
+        )));
+    };
+    let mut resolved = resolve(loaded, package)?;
+    let mut values = Vec::with_capacity(resolved.targets.len());
+    for target in &resolved.targets {
+        let value = read_target(target)?;
+        if target.ecosystem == Some(Ecosystem::Cargo) {
+            resolved.cargo_name = Some(cargo_package_name(target)?);
+        }
+        values.push(value);
+    }
+    check_consistency(&resolved.targets, &values, plan, next)?;
+    if loaded.config.version.write_version {
+        if let Some(lock) = &resolved.cargo_lock {
+            parse_toml(
+                &read_text(lock, relative(loaded.root.as_path(), lock))?,
+                relative(loaded.root.as_path(), lock),
+            )?;
+        }
+        for lock in &resolved.npm_locks {
+            parse_json(
+                &read_text(lock, relative(loaded.root.as_path(), lock))?,
+                relative(loaded.root.as_path(), lock),
+            )?;
+        }
+    }
+    let changelog = if plan.steps.contains(&Step::Changelog) {
+        Some(prepare_changelog(repository, loaded, package, plan, next)?)
+    } else {
+        None
+    };
+    Ok(Validated {
+        resolved,
+        changelog,
+    })
+}
+
+fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved, Error> {
+    let root = loaded.root.as_path();
+    let manifest = match &package.manifest {
+        Manifest::Disabled => None,
+        Manifest::Path(path) => {
+            let absolute = root.join(path);
+            Some((absolute.clone(), ecosystem_for(&absolute)?))
+        }
+        Manifest::Auto => {
+            let cargo = package.directory.join("Cargo.toml");
+            if cargo.is_file() {
+                Some((cargo, Ecosystem::Cargo))
+            } else {
+                let npm = package.directory.join("package.json");
+                npm.is_file().then_some((npm, Ecosystem::Npm))
+            }
+        }
+    };
+
+    let mut targets = Vec::new();
+    if let Some((path, ecosystem)) = &manifest {
+        targets.push(TargetFile {
+            relative: relative(root, path).to_path_buf(),
+            path: path.clone(),
+            format: match ecosystem {
+                Ecosystem::Cargo => TargetFormat::Toml,
+                Ecosystem::Npm => TargetFormat::Json,
+            },
+            key: Some(match ecosystem {
+                Ecosystem::Cargo => "package.version".to_owned(),
+                Ecosystem::Npm => "version".to_owned(),
+            }),
+            regex: None,
+            ecosystem: Some(*ecosystem),
+        });
+    }
+    for file in &package.files {
+        targets.push(TargetFile {
+            path: root.join(&file.path),
+            relative: file.path.clone(),
+            format: file.format,
+            key: file.key.clone(),
+            regex: file.regex.clone(),
+            ecosystem: None,
+        });
+    }
+
+    let manifest_dir = manifest
+        .as_ref()
+        .and_then(|(path, _)| path.parent())
+        .map(Path::to_path_buf);
+    let cargo_manifest = manifest
+        .as_ref()
+        .is_some_and(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo);
+    let cargo_lock = manifest
+        .as_ref()
+        .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo)
+        .and_then(|(path, _)| path.parent())
+        .and_then(find_cargo_lock);
+    let npm_lock_dir = manifest
+        .as_ref()
+        .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Npm)
+        .and_then(|(path, _)| path.parent())
+        .and_then(find_npm_lock_dir);
+    let npm_locks = npm_lock_dir.as_ref().map_or_else(Vec::new, |directory| {
+        ["package-lock.json", "npm-shrinkwrap.json"]
+            .iter()
+            .map(|name| directory.join(name))
+            .filter(|path| path.is_file())
+            .collect()
+    });
+
+    Ok(Resolved {
+        targets,
+        cargo_name: None,
+        cargo_manifest,
+        cargo_lock,
+        npm_locks,
+        npm_lock_dir,
+        manifest_dir,
+    })
+}
+
+fn ecosystem_for(path: &Path) -> Result<Ecosystem, Error> {
+    match path.file_name().and_then(OsStr::to_str) {
+        Some("Cargo.toml") => Ok(Ecosystem::Cargo),
+        Some("package.json") => Ok(Ecosystem::Npm),
+        _ => Err(Error::Config(format!(
+            "manifest `{}` must be `Cargo.toml` or `package.json`",
+            path.display()
+        ))),
+    }
+}
+
+fn find_cargo_lock(directory: &Path) -> Option<PathBuf> {
+    directory
+        .ancestors()
+        .map(|ancestor| ancestor.join("Cargo.lock"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn find_npm_lock_dir(directory: &Path) -> Option<PathBuf> {
+    directory
+        .ancestors()
+        .find(|ancestor| {
+            ancestor.join("package-lock.json").is_file()
+                || ancestor.join("npm-shrinkwrap.json").is_file()
+        })
+        .map(Path::to_path_buf)
+}
+
+fn read_target(target: &TargetFile) -> Result<Version, Error> {
+    let text = read_text(&target.path, &target.relative)?;
+    match target.format {
+        TargetFormat::Toml => {
+            let document = parse_toml(&text, &target.relative)?;
+            let key = target.key.as_deref().unwrap_or_default();
+            let item = lookup_toml(document.as_table(), key).ok_or_else(|| {
+                Error::Repository(format!(
+                    "`{}` has no key `{key}`",
+                    target.relative.display()
+                ))
+            })?;
+            if target.ecosystem == Some(Ecosystem::Cargo) && inherits_version(item) {
+                return Err(Error::Repository(format!(
+                    "`{}` inherits `package.version` from the workspace; declare an explicit version",
+                    target.relative.display()
+                )));
+            }
+            let value = item.as_str().ok_or_else(|| {
+                Error::Repository(format!(
+                    "`{}`: `{key}` does not hold a string",
+                    target.relative.display()
+                ))
+            })?;
+            parse_version(value, target)
+        }
+        TargetFormat::Json => {
+            let document = parse_json(&text, &target.relative)?;
+            let key = target.key.as_deref().unwrap_or_default();
+            let value = lookup_json(&document, key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    Error::Repository(format!(
+                        "`{}`: `{key}` is missing or does not hold a string",
+                        target.relative.display()
+                    ))
+                })?;
+            parse_version(value, target)
+        }
+        TargetFormat::Regex => {
+            let compiled = compile_regex(target)?;
+            let captured = single_capture(&compiled, &text, target)?;
+            parse_version(captured, target)
+        }
+    }
+}
+
+fn cargo_package_name(target: &TargetFile) -> Result<String, Error> {
+    let text = read_text(&target.path, &target.relative)?;
+    let document = parse_toml(&text, &target.relative)?;
+    lookup_toml(document.as_table(), "package.name")
+        .and_then(Item::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Error::Repository(format!(
+                "`{}` has no `[package].name`",
+                target.relative.display()
+            ))
+        })
+}
+
+fn check_consistency(
+    targets: &[TargetFile],
+    values: &[Version],
+    plan: &Plan,
+    next: &Version,
+) -> Result<(), Error> {
+    let (Some(current), Some(authoritative)) = (&plan.current, values.first()) else {
+        return Ok(());
+    };
+    let authoritative_path = targets
+        .first()
+        .map(|target| target.relative.display().to_string())
+        .unwrap_or_default();
+    for (index, (target, value)) in targets.iter().zip(values).enumerate() {
+        let (first, first_label) = if index == 0 {
+            (
+                current,
+                format!(
+                    "latest tag {}",
+                    plan.current_tag.as_deref().unwrap_or_default()
+                ),
+            )
+        } else {
+            (authoritative, format!("from `{authoritative_path}`"))
+        };
+        if value.cmp_precedence(first).is_eq() || value.cmp_precedence(next).is_eq() {
+            continue;
+        }
+        return Err(Error::Repository(format!(
+            "`{}` holds {value}; expected {first} ({first_label}) or {next} (next)",
+            target.relative.display()
+        )));
+    }
+    Ok(())
+}
+
+fn prepare_changelog(
+    repository: &Repository,
+    loaded: &LoadedConfig,
+    package: &ResolvedPackage,
+    plan: &Plan,
+    next: &Version,
+) -> Result<ChangelogPlan, Error> {
+    let relative = package
+        .changelog
+        .clone()
+        .unwrap_or_else(|| package.path.join("CHANGELOG.md"));
+    let path = loaded.root.join(&relative);
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => Some(text),
+        Err(source) if source.kind() == ErrorKind::NotFound => None,
+        Err(source) => {
+            return Err(Error::Environment(format!(
+                "failed to read `{}`: {source}",
+                relative.display()
+            )));
+        }
+    };
+    let rendered =
+        fschangelog::release_section(repository, package, &loaded.config, next, &plan.date)
+            .map_err(|error| match error {
+                fschangelog::history::Error::Git(_) | fschangelog::history::Error::Io { .. } => {
+                    Error::Environment(error.to_string())
+                }
+                _ => Error::Repository(error.to_string()),
+            })?;
+    Ok(ChangelogPlan {
+        path,
+        relative,
+        existing,
+        fragment: rendered.text,
+        linked: rendered.linked,
+    })
+}
+
+fn run_version(
+    resolved: &Resolved,
+    loaded: &LoadedConfig,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    if !loaded.config.version.write_version {
+        return Ok(());
+    }
+    let next = next_version(context.plan)?;
+    for (path, targets) in group_targets(&resolved.targets) {
+        let relative = targets.first().map_or_else(
+            || relative(context.root, &path).to_path_buf(),
+            |t| t.relative.clone(),
+        );
+        let original = read_text(&path, &relative)?;
+        let mut updated = original.clone();
+        for target in targets {
+            updated = apply_edit(&updated, target, next)?;
+        }
+        write_changed(&path, &relative, &original, &updated, context, report)?;
+    }
+    write_lockfiles(resolved, context, report)?;
+    if context.verbose && resolved.cargo_manifest && resolved.cargo_lock.is_none() {
+        report("note: no Cargo.lock found; left unchanged");
+    }
+    Ok(())
+}
+
+fn write_lockfiles(
+    resolved: &Resolved,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    if let Some(lock) = &resolved.cargo_lock {
+        write_cargo_lock(lock, resolved, context, report)?;
+    }
+    for lock in &resolved.npm_locks {
+        write_npm_lock(lock, resolved, context, report)?;
+    }
+    Ok(())
+}
+
+fn write_cargo_lock(
+    lock: &Path,
+    resolved: &Resolved,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    let relative = relative(context.root, lock);
+    let original = read_text(lock, relative)?;
+    let mut document = parse_toml(&original, relative)?;
+    let name = resolved.cargo_name.as_deref().unwrap_or_default();
+    let mut changed = false;
+    if let Some(packages) = document
+        .as_table_mut()
+        .get_mut("package")
+        .and_then(Item::as_array_of_tables_mut)
+    {
+        for package in packages.iter_mut() {
+            let matches = package.get("name").and_then(Item::as_str) == Some(name)
+                && package.get("source").is_none();
+            if matches {
+                package.insert(
+                    "version",
+                    toml_edit::value(next_version(context.plan)?.to_string()),
+                );
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        if context.verbose {
+            report(&format!(
+                "note: {} has no entry for {name}; left unchanged",
+                relative.display()
+            ));
+        }
+        return Ok(());
+    }
+    write_changed(
+        lock,
+        relative,
+        &original,
+        &document.to_string(),
+        context,
+        report,
+    )
+}
+
+fn write_npm_lock(
+    lock: &Path,
+    resolved: &Resolved,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    let relative = relative(context.root, lock);
+    let original = read_text(lock, relative)?;
+    let mut document = parse_json(&original, relative)?;
+    let next = next_version(context.plan)?.to_string();
+    let Some(object) = document.as_object_mut() else {
+        return Err(Error::Repository(format!(
+            "`{}` is not a JSON object",
+            relative.display()
+        )));
+    };
+    let member = match (&resolved.manifest_dir, &resolved.npm_lock_dir) {
+        (Some(manifest), Some(lock_dir)) => manifest != lock_dir,
+        _ => false,
+    };
+    let mut changed = false;
+    if member {
+        let member_path = resolve_workspace_path(resolved, lock_dir_of(lock));
+        let packages = object
+            .get_mut("packages")
+            .and_then(serde_json::Value::as_object_mut);
+        match (packages, member_path) {
+            (Some(packages), Some(member_path)) => {
+                if let Some(entry) = packages
+                    .get_mut(&member_path)
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    entry.insert("version".to_owned(), serde_json::Value::String(next));
+                    changed = true;
+                }
+            }
+            _ => {
+                if context.verbose {
+                    report(&format!(
+                        "skip {}: lockfile version 1 has no workspace entries",
+                        relative.display()
+                    ));
+                }
+            }
+        }
+    } else {
+        object.insert(
+            "version".to_owned(),
+            serde_json::Value::String(next.clone()),
+        );
+        if let Some(root) = object
+            .get_mut("packages")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|packages| packages.get_mut(""))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            root.insert("version".to_owned(), serde_json::Value::String(next));
+        }
+        changed = true;
+    }
+    if !changed {
+        return Ok(());
+    }
+    let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
+        Error::Environment(format!(
+            "failed to serialize `{}`: {error}",
+            relative.display()
+        ))
+    })?;
+    updated.push('\n');
+    write_changed(lock, relative, &original, &updated, context, report)
+}
+
+fn lock_dir_of(lock: &Path) -> &Path {
+    lock.parent().unwrap_or_else(|| Path::new("."))
+}
+
+fn resolve_workspace_path(resolved: &Resolved, lock_dir: &Path) -> Option<String> {
+    let manifest = resolved.manifest_dir.as_deref()?;
+    let path = manifest.strip_prefix(lock_dir).ok()?;
+    let text = path.to_string_lossy().replace('\\', "/");
+    Some(if text.is_empty() {
+        ".".to_owned()
+    } else {
+        text
+    })
+}
+
+fn run_changelog(
+    changelog: Option<&ChangelogPlan>,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    let Some(changelog) = changelog else {
+        return Ok(());
+    };
+    if !changelog.linked {
+        report("note: no usable `origin` remote; links omitted");
+    }
+    if changelog.fragment.is_empty() {
+        if context.verbose {
+            report(&format!(
+                "skip changelog: nothing to render in {}",
+                changelog.relative.display()
+            ));
+        }
+        return Ok(());
+    }
+    let version = next_version(context.plan)?.to_string();
+    let updated = if let Some(existing) = &changelog.existing {
+        let Some(updated) = insert(existing, &version, &changelog.fragment) else {
+            report(&format!(
+                "note: {} already has a section for {version}; left unchanged",
+                changelog.relative.display()
+            ));
+            return Ok(());
+        };
+        updated
+    } else {
+        format!("{HEADER}{}", changelog.fragment)
+    };
+    if changelog.existing.as_deref() == Some(updated.as_str()) {
+        if context.verbose {
+            report(&format!(
+                "skip changelog: {} is up to date",
+                changelog.relative.display()
+            ));
+        }
+        return Ok(());
+    }
+    write_changed(
+        &changelog.path,
+        &changelog.relative,
+        changelog.existing.as_deref().unwrap_or_default(),
+        &updated,
+        context,
+        report,
+    )
+}
+
+fn insert(existing: &str, version: &str, fragment: &str) -> Option<String> {
+    let lines = split_lines(existing);
+    if lines
+        .iter()
+        .any(|line| heading_version(line).is_some_and(|found| found == version))
+    {
+        return None;
+    }
+    if let Some(start) = lines
+        .iter()
+        .position(|line| heading_version(line).as_deref() == Some("Unreleased"))
+    {
+        let body_start = start.saturating_add(1);
+        let body_end = lines
+            .get(body_start..)
+            .and_then(|rest| rest.iter().position(|line| line.starts_with("## ")))
+            .map_or(lines.len(), |offset| body_start.saturating_add(offset));
+        let body = lines
+            .get(body_start..body_end)
+            .map_or_else(String::new, <[String]>::concat);
+        let (heading, fragment_body) = fragment.split_once('\n').unwrap_or((fragment, ""));
+        let body = if body.trim().is_empty() {
+            fragment_body.to_owned()
+        } else {
+            body
+        };
+        let mut output = lines
+            .get(..start)
+            .map_or_else(String::new, <[String]>::concat);
+        output.push_str(heading);
+        output.push('\n');
+        output.push_str(&body);
+        if !body.ends_with('\n') {
+            output.push('\n');
+        }
+        if let Some(rest) = lines.get(body_end..) {
+            separate(&mut output);
+            output.push_str(&rest.concat());
+        }
+        return Some(output);
+    }
+    if let Some(index) = lines.iter().position(|line| line.starts_with("## [")) {
+        let mut output = lines
+            .get(..index)
+            .map_or_else(String::new, <[String]>::concat);
+        separate(&mut output);
+        output.push_str(fragment);
+        if !fragment.ends_with('\n') {
+            output.push('\n');
+        }
+        if let Some(rest) = lines.get(index..) {
+            separate(&mut output);
+            output.push_str(&rest.concat());
+        }
+        return Some(output);
+    }
+    let mut output = existing.to_owned();
+    if output.is_empty() {
+        output.push_str(HEADER);
+    } else {
+        separate(&mut output);
+    }
+    output.push_str(fragment);
+    if !fragment.ends_with('\n') {
+        output.push('\n');
+    }
+    Some(output)
+}
+
+fn separate(output: &mut String) {
+    if output.ends_with("\n\n") || output.is_empty() {
+        return;
+    }
+    if output.ends_with('\n') {
+        output.push('\n');
+    } else {
+        output.push_str("\n\n");
+    }
+}
+
+fn split_lines(text: &str) -> Vec<String> {
+    text.split_inclusive('\n').map(str::to_owned).collect()
+}
+
+fn heading_version(line: &str) -> Option<String> {
+    let rest = line
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("## ")?
+        .trim_start();
+    let label = rest
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(label, _)| label))
+        .unwrap_or_else(|| rest.split_whitespace().next().unwrap_or_default());
+    let label = label.strip_prefix('v').unwrap_or(label);
+    (!label.is_empty()).then(|| label.to_owned())
+}
+
+fn group_targets(targets: &[TargetFile]) -> Vec<(PathBuf, Vec<&TargetFile>)> {
+    let mut groups: Vec<(PathBuf, Vec<&TargetFile>)> = Vec::new();
+    for target in targets {
+        if let Some((_, group)) = groups.iter_mut().find(|(path, _)| path == &target.path) {
+            group.push(target);
+        } else {
+            groups.push((target.path.clone(), vec![target]));
+        }
+    }
+    groups
+}
+
+fn apply_edit(text: &str, target: &TargetFile, next: &Version) -> Result<String, Error> {
+    match target.format {
+        TargetFormat::Toml => {
+            let mut document = parse_toml(text, &target.relative)?;
+            let key = target.key.as_deref().unwrap_or_default();
+            let item = lookup_toml_mut(document.as_table_mut(), key).ok_or_else(|| {
+                Error::Environment(format!(
+                    "`{}` lost its key `{key}`",
+                    target.relative.display()
+                ))
+            })?;
+            *item = toml_edit::value(next.to_string());
+            Ok(document.to_string())
+        }
+        TargetFormat::Json => {
+            let mut document = parse_json(text, &target.relative)?;
+            set_json(
+                &mut document,
+                target.key.as_deref().unwrap_or_default(),
+                next,
+            )?;
+            let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
+                Error::Environment(format!(
+                    "failed to serialize `{}`: {error}",
+                    target.relative.display()
+                ))
+            })?;
+            updated.push('\n');
+            Ok(updated)
+        }
+        TargetFormat::Regex => {
+            let compiled = compile_regex(target)?;
+            let mut matches = compiled.captures_iter(text);
+            let Some(captures) = matches.next() else {
+                return Err(Error::Environment(format!(
+                    "`{}` no longer matches its pattern",
+                    target.relative.display()
+                )));
+            };
+            if matches.next().is_some() {
+                return Err(Error::Environment(format!(
+                    "`{}` matches its pattern more than once",
+                    target.relative.display()
+                )));
+            }
+            let range = captures
+                .get(1)
+                .ok_or_else(|| {
+                    Error::Environment(format!(
+                        "`{}` lost its capture group",
+                        target.relative.display()
+                    ))
+                })?
+                .range();
+            let mut updated = text.to_owned();
+            updated.replace_range(range, &next.to_string());
+            Ok(updated)
+        }
+    }
+}
+
+fn write_changed(
+    path: &Path,
+    relative: &Path,
+    original: &str,
+    updated: &str,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    if original == updated {
+        if context.verbose {
+            report(&format!(
+                "skip version: {} is up to date",
+                relative.display()
+            ));
+        }
+        return Ok(());
+    }
+    if context.plan.dry_run {
+        report(&format!("would write {}", relative.display()));
+        return Ok(());
+    }
+    write_atomic(path, updated)?;
+    report(&format!("wrote {}", relative.display()));
+    Ok(())
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<(), Error> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|source| {
+        Error::Environment(format!(
+            "failed to create a temporary file next to `{}`: {source}",
+            path.display()
+        ))
+    })?;
+    temporary.write_all(contents.as_bytes()).map_err(|source| {
+        Error::Environment(format!("failed to write `{}`: {source}", path.display()))
+    })?;
+    if let Ok(metadata) = fs::metadata(path) {
+        fs::set_permissions(temporary.path(), metadata.permissions()).ok();
+    }
+    temporary.persist(path).map_err(|error| {
+        Error::Environment(format!(
+            "failed to replace `{}`: {}",
+            path.display(),
+            error.error
+        ))
+    })?;
+    Ok(())
+}
+
+fn next_version(plan: &Plan) -> Result<&Version, Error> {
+    plan.next
+        .as_ref()
+        .ok_or_else(|| Error::Repository("no release to apply".to_owned()))
+}
+
+fn parse_toml(text: &str, relative: &Path) -> Result<DocumentMut, Error> {
+    text.parse::<DocumentMut>().map_err(|error| {
+        Error::Repository(format!(
+            "`{}` is not valid TOML: {error}",
+            relative.display()
+        ))
+    })
+}
+
+fn parse_json(text: &str, relative: &Path) -> Result<serde_json::Value, Error> {
+    serde_json::from_str(text).map_err(|error| {
+        Error::Repository(format!(
+            "`{}` is not valid JSON: {error}",
+            relative.display()
+        ))
+    })
+}
+
+fn read_text(path: &Path, relative: &Path) -> Result<String, Error> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(source) if source.kind() == ErrorKind::NotFound => Err(Error::Repository(format!(
+            "target `{}` does not exist",
+            relative.display()
+        ))),
+        Err(source) => Err(Error::Environment(format!(
+            "failed to read `{}`: {source}",
+            relative.display()
+        ))),
+    }
+}
+
+fn lookup_toml<'a>(table: &'a Table, key: &str) -> Option<&'a Item> {
+    let mut segments = key.split('.');
+    let mut item = table.get(segments.next()?)?;
+    for segment in segments {
+        item = item.as_table_like()?.get(segment)?;
+    }
+    Some(item)
+}
+
+fn lookup_toml_mut<'a>(table: &'a mut Table, key: &str) -> Option<&'a mut Item> {
+    let mut segments = key.split('.');
+    let mut item = table.get_mut(segments.next()?)?;
+    for segment in segments {
+        item = item.as_table_like_mut()?.get_mut(segment)?;
+    }
+    Some(item)
+}
+
+fn inherits_version(item: &Item) -> bool {
+    item.as_table_like()
+        .and_then(|table| table.get("workspace"))
+        .and_then(Item::as_bool)
+        .is_some_and(|workspace| workspace)
+}
+
+fn lookup_json<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    let mut segments = key.split('.');
+    let mut value = value.as_object()?.get(segments.next()?)?;
+    for segment in segments {
+        value = value.as_object()?.get(segment)?;
+    }
+    Some(value)
+}
+
+fn set_json(value: &mut serde_json::Value, key: &str, next: &Version) -> Result<(), Error> {
+    let mut segments = key.split('.').peekable();
+    let mut current = value;
+    while let Some(segment) = segments.next() {
+        let is_last = segments.peek().is_none();
+        let object = current
+            .as_object_mut()
+            .ok_or_else(|| Error::Environment(format!("`{key}` does not address a JSON object")))?;
+        if is_last {
+            object.insert(
+                segment.to_owned(),
+                serde_json::Value::String(next.to_string()),
+            );
+            return Ok(());
+        }
+        current = object
+            .get_mut(segment)
+            .ok_or_else(|| Error::Environment(format!("`{key}` is missing")))?;
+    }
+    Err(Error::Environment(format!("`{key}` is empty")))
+}
+
+fn compile_regex(target: &TargetFile) -> Result<Regex, Error> {
+    let pattern = target.regex.as_deref().unwrap_or_default();
+    Regex::new(pattern).map_err(|error| {
+        Error::Config(format!(
+            "`{}`: `{pattern}` is not a valid regular expression: {error}",
+            target.relative.display()
+        ))
+    })
+}
+
+fn single_capture<'a>(regex: &Regex, text: &'a str, target: &TargetFile) -> Result<&'a str, Error> {
+    let pattern = target.regex.as_deref().unwrap_or_default();
+    let mut matches = regex.captures_iter(text);
+    let Some(captures) = matches.next() else {
+        return Err(Error::Repository(format!(
+            "`{}` does not match `{pattern}`",
+            target.relative.display()
+        )));
+    };
+    if matches.next().is_some() {
+        return Err(Error::Repository(format!(
+            "`{}` matches `{pattern}` more than once; exactly one match is required",
+            target.relative.display()
+        )));
+    }
+    captures
+        .get(1)
+        .and_then(|capture| text.get(capture.range()))
+        .ok_or_else(|| {
+            Error::Repository(format!(
+                "`{}` has no first capture in `{pattern}`",
+                target.relative.display()
+            ))
+        })
+}
+
+fn parse_version(value: &str, target: &TargetFile) -> Result<Version, Error> {
+    Version::parse(value).map_err(|_| {
+        Error::Repository(format!(
+            "`{}` holds `{value}`, which is not a version",
+            target.relative.display()
+        ))
+    })
+}
+
+fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
