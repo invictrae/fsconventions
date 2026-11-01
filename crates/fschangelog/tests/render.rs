@@ -2,9 +2,10 @@ mod common;
 
 use std::error::Error;
 use std::fs;
+use std::path::PathBuf;
 
 use fschangelog::{Repository, section};
-use fsconventions::Config;
+use fsconventions::{Config, ResolvedPackage};
 use semver::Version;
 
 fn history(origin: Option<&str>) -> Result<common::Fixture, Box<dyn Error>> {
@@ -41,6 +42,55 @@ fn history(origin: Option<&str>) -> Result<common::Fixture, Box<dyn Error>> {
     Ok(fixture)
 }
 
+/// A repository holding two packages, each with its own commits.
+fn two_packages() -> Result<(common::Fixture, Config), Box<dyn Error>> {
+    let mut fixture = common::Fixture::init(Some("https://github.com/invictrae/fscommit.git"))?;
+    fixture.commit_files(
+        "feat(api): serve JSON\n",
+        1_793_102_400,
+        &[("crates/api/src/lib.rs", "pub fn serve() {}\n")],
+    )?;
+    fixture.commit_files(
+        "feat(web): render pages\n",
+        1_793_188_800,
+        &[("crates/web/src/app.rs", "pub fn app() {}\n")],
+    )?;
+    fixture.commit_files(
+        "fix(api): reject empty bodies\n",
+        1_793_275_200,
+        &[("crates/api/src/lib.rs", "pub fn serve(body: &str) {}\n")],
+    )?;
+    let config = Config::from_toml(
+        r#"
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages]]
+name = "web"
+path = "crates/web"
+"#,
+    )?;
+    Ok((fixture, config))
+}
+
+fn package(fixture: &common::Fixture, name: &str) -> ResolvedPackage {
+    let path = PathBuf::from(format!("crates/{name}"));
+    ResolvedPackage {
+        name: name.to_owned(),
+        directory: fixture.path().join(&path),
+        path,
+    }
+}
+
+fn root_package(fixture: &common::Fixture) -> ResolvedPackage {
+    ResolvedPackage {
+        name: "root".to_owned(),
+        path: PathBuf::new(),
+        directory: fixture.path().to_path_buf(),
+    }
+}
+
 fn expected(name: &str) -> Result<String, Box<dyn Error>> {
     let path = format!("{}/tests/golden/{name}", env!("CARGO_MANIFEST_DIR"));
     Ok(fs::read_to_string(path)?.replace("\r\n", "\n"))
@@ -49,7 +99,7 @@ fn expected(name: &str) -> Result<String, Box<dyn Error>> {
 fn commit_ids(repository: &Repository) -> Result<Vec<String>, Box<dyn Error>> {
     let head = repository.head()?;
     Ok(repository
-        .commits_between(&head, None)?
+        .commits_between(&head, None, None)?
         .into_iter()
         .map(|commit| commit.sha)
         .collect())
@@ -75,8 +125,8 @@ fn released_section_matches_golden() {
     let repository = Repository::discover(fixture.path()).unwrap();
     let rendered = section(
         &repository,
-        &Config::default().changelog,
-        "v{version}",
+        &root_package(&fixture),
+        &Config::default(),
         Some(&Version::new(2, 0, 0)),
     )
     .unwrap();
@@ -91,8 +141,8 @@ fn unreleased_section_matches_golden() {
     let repository = Repository::discover(fixture.path()).unwrap();
     let rendered = section(
         &repository,
-        &Config::default().changelog,
-        "v{version}",
+        &root_package(&fixture),
+        &Config::default(),
         None,
     )
     .unwrap();
@@ -105,8 +155,9 @@ fn identical_history_renders_identical_bytes() {
     let fixture = history(Some("git@github.com:invictrae/fscommit.git")).unwrap();
     let repository = Repository::discover(fixture.path()).unwrap();
     let config = Config::default();
-    let first = section(&repository, &config.changelog, "v{version}", None).unwrap();
-    let second = section(&repository, &config.changelog, "v{version}", None).unwrap();
+    let package = root_package(&fixture);
+    let first = section(&repository, &package, &config, None).unwrap();
+    let second = section(&repository, &package, &config, None).unwrap();
     assert_eq!(first, second);
 }
 
@@ -116,8 +167,8 @@ fn unknown_version_is_an_error() {
     let repository = Repository::discover(fixture.path()).unwrap();
     let result = section(
         &repository,
-        &Config::default().changelog,
-        "v{version}",
+        &root_package(&fixture),
+        &Config::default(),
         Some(&Version::new(9, 9, 9)),
     );
     assert!(result.is_err());
@@ -133,8 +184,8 @@ fn empty_range_renders_nothing() {
     let repository = Repository::discover(fixture.path()).unwrap();
     let rendered = section(
         &repository,
-        &Config::default().changelog,
-        "v{version}",
+        &root_package(&fixture),
+        &Config::default(),
         None,
     )
     .unwrap();
@@ -151,8 +202,8 @@ fn missing_remote_drops_every_link() {
     let repository = Repository::discover(fixture.path()).unwrap();
     let rendered = section(
         &repository,
-        &Config::default().changelog,
-        "v{version}",
+        &root_package(&fixture),
+        &Config::default(),
         None,
     )
     .unwrap();
@@ -164,4 +215,101 @@ fn missing_remote_drops_every_link() {
         "commit reference missing: {}",
         rendered.text
     );
+}
+
+#[test]
+fn each_package_renders_only_its_own_commits() {
+    let (fixture, config) = two_packages().unwrap();
+    let repository = Repository::discover(fixture.path()).unwrap();
+    let api = section(&repository, &package(&fixture, "api"), &config, None).unwrap();
+    let web = section(&repository, &package(&fixture, "web"), &config, None).unwrap();
+
+    assert!(api.text.contains("serve JSON"), "{}", api.text);
+    assert!(api.text.contains("reject empty bodies"), "{}", api.text);
+    assert!(!api.text.contains("render pages"), "{}", api.text);
+    assert!(web.text.contains("render pages"), "{}", web.text);
+    assert!(!web.text.contains("serve JSON"), "{}", web.text);
+}
+
+#[test]
+fn configured_sections_replace_the_default_order() {
+    let mut fixture =
+        common::Fixture::init(Some("https://github.com/invictrae/fscommit.git")).unwrap();
+    fixture.commit("feat: add a flag\n", 1_793_102_400).unwrap();
+    fixture.commit("fix: drop a flag\n", 1_793_188_800).unwrap();
+    fixture
+        .commit("chore: tidy the manifest\n", 1_793_275_200)
+        .unwrap();
+    let config = Config::from_toml(
+        r#"
+[[changelog.sections]]
+title = "Fixes"
+types = ["fix"]
+
+[[changelog.sections]]
+title = "Features"
+types = ["feat"]
+"#,
+    )
+    .unwrap();
+    let repository = Repository::discover(fixture.path()).unwrap();
+    let rendered = section(&repository, &root_package(&fixture), &config, None).unwrap();
+
+    let fixes = rendered.text.find("### Fixes").unwrap();
+    let features = rendered.text.find("### Features").unwrap();
+    assert!(fixes < features, "{}", rendered.text);
+    assert!(!rendered.text.contains("### Added"), "{}", rendered.text);
+    assert!(
+        !rendered.text.contains("tidy the manifest"),
+        "{}",
+        rendered.text
+    );
+}
+
+#[test]
+fn the_tag_template_names_its_package() {
+    let mut fixture =
+        common::Fixture::init(Some("https://github.com/invictrae/fscommit.git")).unwrap();
+    fixture
+        .commit_files(
+            "feat: serve JSON\n",
+            1_793_102_400,
+            &[("crates/api/src/lib.rs", "pub fn serve() {}\n")],
+        )
+        .unwrap();
+    fixture.tag("api-v0.1.0", 1_793_102_400).unwrap();
+    fixture
+        .commit_files(
+            "feat: serve YAML\n",
+            1_793_188_800,
+            &[("crates/api/src/lib.rs", "pub fn serve() -> YAML {}\n")],
+        )
+        .unwrap();
+    let config = Config::from_toml(
+        r#"
+[version]
+tag-template = "{package}-v{version}"
+
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages]]
+name = "web"
+path = "crates/web"
+"#,
+    )
+    .unwrap();
+    let repository = Repository::discover(fixture.path()).unwrap();
+    let rendered = section(
+        &repository,
+        &package(&fixture, "api"),
+        &config,
+        Some(&Version::new(0, 1, 0)),
+    )
+    .unwrap();
+
+    assert!(rendered.text.starts_with("## [0.1.0]"), "{}", rendered.text);
+    assert!(rendered.text.contains("serve JSON"), "{}", rendered.text);
+    assert!(!rendered.text.contains("serve YAML"), "{}", rendered.text);
 }

@@ -148,11 +148,18 @@ impl Repository {
 
     /// Returns the commits reachable from `tip`, excluding those reachable from `hidden`.
     ///
+    /// With `package`, only commits that change something below that path are kept.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Invalid`] for a malformed id and a gix error when the
     /// walk fails.
-    pub fn commits_between(&self, tip: &str, hidden: Option<&str>) -> Result<Vec<Commit>, Error> {
+    pub fn commits_between(
+        &self,
+        tip: &str,
+        hidden: Option<&str>,
+        package: Option<&Path>,
+    ) -> Result<Vec<Commit>, Error> {
         let mut walk = self.inner.rev_walk([object_id(tip)?]);
         if let Some(hidden) = hidden {
             walk = walk.with_hidden([object_id(hidden)?]);
@@ -160,17 +167,41 @@ impl Repository {
         let mut commits = Vec::new();
         for info in walk.all()? {
             let info = info?;
-            let object = info.object()?;
+            let commit = info.object()?;
+            if let Some(package) = package
+                && !touches(&commit, package)?
+            {
+                continue;
+            }
+            let time = commit.time()?;
             commits.push(Commit {
                 sha: info.id.to_string(),
-                message: object.message_raw()?.to_string(),
-                time: object.time()?.seconds,
-                date: format_date(object.time()?)?,
-                parents: info.parent_ids().count(),
+                message: commit.message_raw()?.to_string(),
+                time: time.seconds,
+                date: format_date(time)?,
+                parents: commit.parent_ids().count(),
             });
         }
         Ok(commits)
     }
+}
+
+/// Returns whether `path` differs between `commit` and its first parent.
+fn touches(commit: &gix::Commit<'_>, path: &Path) -> Result<bool, Error> {
+    let now = subtree(commit, path)?;
+    let before = match commit.parent_ids().next() {
+        Some(parent) => subtree(&parent.object()?.try_into_commit()?, path)?,
+        None => None,
+    };
+    Ok(now != before)
+}
+
+/// Returns the id of the subtree at `path`, or `None` when there is none.
+fn subtree(commit: &gix::Commit<'_>, path: &Path) -> Result<Option<gix::ObjectId>, Error> {
+    let Some(entry) = commit.tree()?.lookup_entry_by_path(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(entry.id().detach()))
 }
 
 /// Normalizes a remote URL to `https://host/owner/repo`.

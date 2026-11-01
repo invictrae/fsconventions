@@ -2,14 +2,14 @@
 
 use std::collections::HashSet;
 
-use fsconventions::ChangelogConfig;
+use fsconventions::{Config, ResolvedPackage};
 use semver::Version;
 
 use crate::changelog::{Release, Rendered, sections};
 use crate::history::{Error, Repository, Tag};
 
-/// Renders one section: unreleased when `version` is `None`, otherwise the
-/// release tagged with that version.
+/// Renders the section for `package`: unreleased when `version` is `None`,
+/// otherwise the release tagged with that version.
 ///
 /// # Errors
 ///
@@ -17,15 +17,18 @@ use crate::history::{Error, Repository, Tag};
 /// version is not tagged.
 pub fn section(
     repository: &Repository,
-    changelog: &ChangelogConfig,
-    template: &str,
+    package: &ResolvedPackage,
+    config: &Config,
     version: Option<&Version>,
 ) -> Result<Rendered, Error> {
     let base = repository.origin_base();
+    let template = &config.version.tag_template;
     let tags = repository.tags()?;
     let candidates: Vec<(&Tag, Version)> = tags
         .iter()
-        .filter_map(|tag| tag_version(template, &tag.name).map(|version| (tag, version)))
+        .filter_map(|tag| {
+            tag_version(template, &package.name, &tag.name).map(|version| (tag, version))
+        })
         .collect();
 
     let (mut release, tip, hidden) = if let Some(requested) = version {
@@ -65,8 +68,9 @@ pub fn section(
         (release, tip, previous.map(|tag| tag.commit.clone()))
     };
 
-    let commits = repository.commits_between(&tip, hidden.as_deref())?;
-    release.sections = sections(&commits, changelog);
+    let scope = (!package.path.as_os_str().is_empty()).then_some(package.path.as_path());
+    let commits = repository.commits_between(&tip, hidden.as_deref(), scope)?;
+    release.sections = sections(&commits, &config.changelog);
     Ok(Rendered {
         text: release.render(base.as_deref()),
         linked: base.is_some(),
@@ -87,9 +91,12 @@ fn previous_tag<'a>(
         .map(|(tag, _)| *tag)
 }
 
-/// Extracts the version capture from a tag name.
-fn tag_version(template: &str, name: &str) -> Option<Version> {
-    // shortcut: `{package}` is not substituted until packages are selectable
-    let (prefix, suffix) = template.split_once("{version}")?;
+const PACKAGE_PLACEHOLDER: &str = "{package}";
+const VERSION_PLACEHOLDER: &str = "{version}";
+
+/// Extracts the version capture from a tag name of one package.
+fn tag_version(template: &str, package: &str, name: &str) -> Option<Version> {
+    let template = template.replace(PACKAGE_PLACEHOLDER, package);
+    let (prefix, suffix) = template.split_once(VERSION_PLACEHOLDER)?;
     Version::parse(name.strip_prefix(prefix)?.strip_suffix(suffix)?).ok()
 }

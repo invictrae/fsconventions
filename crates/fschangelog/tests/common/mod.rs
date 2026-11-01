@@ -12,6 +12,7 @@ pub struct Fixture {
     dir: tempfile::TempDir,
     repo: gix::Repository,
     head: Option<gix::ObjectId>,
+    tree: Option<gix::ObjectId>,
 }
 
 impl Fixture {
@@ -32,6 +33,7 @@ impl Fixture {
             dir,
             repo,
             head: None,
+            tree: None,
         })
     }
 
@@ -42,7 +44,35 @@ impl Fixture {
 
     /// Commits `message` with a fixed identity at `seconds` since the epoch.
     pub fn commit(&mut self, message: &str, seconds: i64) -> Result<String, Box<dyn Error>> {
-        let tree = self.repo.write_object(gix::objs::Tree::default())?;
+        let tree = self.repo.write_object(gix::objs::Tree::default())?.detach();
+        self.commit_tree(message, seconds, tree)
+    }
+
+    /// Commits `message` after writing `files` on top of the previous tree.
+    pub fn commit_files(
+        &mut self,
+        message: &str,
+        seconds: i64,
+        files: &[(&str, &str)],
+    ) -> Result<String, Box<dyn Error>> {
+        let mut editor = match self.tree {
+            Some(tree) => self.repo.edit_tree(tree)?,
+            None => self.repo.empty_tree().edit()?,
+        };
+        for (path, content) in files {
+            let blob = self.repo.write_blob(content)?.detach();
+            editor.upsert(*path, gix::objs::tree::EntryKind::Blob, blob)?;
+        }
+        let tree = editor.write()?.detach();
+        self.commit_tree(message, seconds, tree)
+    }
+
+    fn commit_tree(
+        &mut self,
+        message: &str,
+        seconds: i64,
+        tree: gix::ObjectId,
+    ) -> Result<String, Box<dyn Error>> {
         let time = format!("{seconds} +0000");
         let signature = SignatureRef {
             name: BStr::new("Fixture"),
@@ -60,6 +90,7 @@ impl Fixture {
         )?;
         let id = id.detach();
         self.head = Some(id);
+        self.tree = Some(tree);
         Ok(id.to_string())
     }
 

@@ -13,6 +13,7 @@ Render one changelog section from git history.
 Usage: fschangelog [OPTIONS]
 
 Options:
+      --package <NAME>     Render this package when several are declared
       --version <VERSION>  Render the released section for this version
   -o, --output <FILE>      Write the same bytes to this file
       --config <PATH>      Load this config instead of walking up from the cwd
@@ -24,6 +25,7 @@ Options:
 ";
 
 struct Options {
+    package: Option<String>,
     version: Option<Version>,
     output: Option<PathBuf>,
     config: Option<PathBuf>,
@@ -70,12 +72,14 @@ fn run() -> Result<u8, CliError> {
     })?;
     let loaded = fsconventions::load(&cwd, options.config.as_deref())
         .map_err(|error| config_error(&error))?;
+    let packages = loaded.packages().map_err(|error| config_error(&error))?;
+    let package = select_package(&packages, options.package.as_deref())?;
     let repository = Repository::discover(&cwd).map_err(|error| repository_error(&error))?;
 
     let rendered = section(
         &repository,
-        &loaded.config.changelog,
-        &loaded.config.version.tag_template,
+        package,
+        &loaded.config,
         options.version.as_ref(),
     )
     .map_err(|error| section_error(&error))?;
@@ -99,8 +103,29 @@ fn run() -> Result<u8, CliError> {
     Ok(0)
 }
 
+fn select_package<'a>(
+    packages: &'a [fsconventions::ResolvedPackage],
+    requested: Option<&str>,
+) -> Result<&'a fsconventions::ResolvedPackage, CliError> {
+    if let Some(name) = requested {
+        return packages
+            .iter()
+            .find(|package| package.name == name)
+            .ok_or_else(|| {
+                invocation_error(format!(
+                    "unknown package `{name}`, no declared package has that name"
+                ))
+            });
+    }
+    packages
+        .first()
+        .filter(|_| packages.len() == 1)
+        .ok_or_else(|| invocation_error("several packages declared; pass --package"))
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
     let mut options = Options {
+        package: None,
         version: None,
         output: None,
         config: None,
@@ -110,6 +135,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
         match arg.as_str() {
             "-h" | "--help" => return Ok(Invocation::Help),
             "-V" => return Ok(Invocation::Version),
+            "--package" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--package requires a value"))?;
+                options.package = Some(value);
+            }
             "--version" => {
                 let value = args
                     .next()
@@ -137,7 +168,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
             "-q" | "--quiet" => options.quiet = true,
             "-v" | "--verbose" => {}
             _ => {
-                if let Some(value) = arg.strip_prefix("--version=") {
+                if let Some(value) = arg.strip_prefix("--package=") {
+                    options.package = Some(value.to_owned());
+                } else if let Some(value) = arg.strip_prefix("--version=") {
                     set_version(&mut options, value)?;
                 } else if let Some(value) = arg.strip_prefix("--output=") {
                     options.output = Some(PathBuf::from(value));
