@@ -148,7 +148,11 @@ impl Repository {
         if let Some(operation) = self.in_progress() {
             return Err(Error::OperationInProgress(operation.to_owned()));
         }
-        Ok(head.id().ok_or_else(|| Error::UnknownRevision("HEAD has no commits".to_owned()))?.detach().to_string())
+        Ok(head
+            .id()
+            .ok_or_else(|| Error::UnknownRevision("HEAD has no commits".to_owned()))?
+            .detach()
+            .to_string())
     }
 
     /// Returns the unfinished operation a repository carries, if any.

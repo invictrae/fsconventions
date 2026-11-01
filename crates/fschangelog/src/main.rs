@@ -236,7 +236,7 @@ fn section_error(error: &HistoryError) -> CliError {
     }
 }
 
-fn history_code(error: &HistoryError) -> u8 {
+const fn history_code(error: &HistoryError) -> u8 {
     match error {
         HistoryError::Git(_) | HistoryError::Io { .. } => 3,
         _ => 1,
