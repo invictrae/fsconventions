@@ -201,14 +201,17 @@ pub fn analyze<'a>(
     let chain_ends = chain_ends(&reverts, &records);
     let active = active_reverts(&reverts, &chain_ends);
     let mut toggles: HashMap<&str, bool> = HashMap::new();
-    for (revert, target) in &chain_ends {
+    for (revert, target) in &reverts {
         let Some(target) = target else {
             continue;
         };
-        if active.get(revert).copied().unwrap_or(false) {
-            let toggle = toggles.entry(target).or_insert(false);
-            *toggle = !*toggle;
+        if !active.get(revert).copied().unwrap_or(false)
+            || matches!(records.get(target), Some(Record::Revert { .. }))
+        {
+            continue;
         }
+        let toggle = toggles.entry(target).or_insert(false);
+        *toggle = !*toggle;
     }
 
     let mut bump = Bump::None;
@@ -534,7 +537,9 @@ mod tests {
 
     #[test]
     fn configured_levels_apply() {
-        let config = config("[version.type-bumps]\nsecurity = \"patch\"\nchore = \"none\"\n");
+        let config = config(
+            "[commit]\ntypes = [\"security\", \"chore\"]\n\n[version.type-bumps]\nsecurity = \"patch\"\nchore = \"none\"\n",
+        );
         let analysis = analyze(
             [
                 CommitInput {
