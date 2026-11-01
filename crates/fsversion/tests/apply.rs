@@ -1061,3 +1061,72 @@ fn the_release_commit_runs_no_hooks() {
 
     assert!(output.status.success(), "{}", stderr(&output));
 }
+
+/// A root package at `demo` with no tag, so the next version is the first one.
+fn first_release_repository() -> Result<common::Fixture, Box<dyn Error>> {
+    let mut fixture = common::Fixture::init()?;
+    fixture.commit_files(
+        "feat: start\n",
+        1,
+        &[
+            (
+                "conventions.toml",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n",
+            ),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.0.1\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", "pub fn a() {}\n"),
+        ],
+    )?;
+    Ok(fixture)
+}
+
+fn run_with_empty_global_config(directory: &Path, args: &[&str]) -> Result<Output, Box<dyn Error>> {
+    let global = tempfile::tempdir()?;
+    let config = global.path().join("gitconfig");
+    fs::write(&config, "")?;
+    Ok(Command::new(env!("CARGO_BIN_EXE_fsversion"))
+        .current_dir(directory)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()?)
+}
+
+#[test]
+fn a_first_release_commits_the_package_and_version() {
+    let fixture = with_identity(first_release_repository().unwrap()).unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let repo = fixture.repo().unwrap();
+    assert_eq!(
+        repo.head_commit()
+            .unwrap()
+            .message_raw()
+            .unwrap()
+            .to_string(),
+        "demo 0.1.0\n"
+    );
+}
+
+#[test]
+fn a_missing_identity_fails_before_writing_and_in_dry_run() {
+    let fixture = release_repository().unwrap();
+
+    let dry = run_with_empty_global_config(fixture.path(), &["--commit", "--dry-run"]).unwrap();
+    assert_eq!(dry.status.code(), Some(3), "{}", stderr(&dry));
+    assert!(stderr(&dry).contains("user.name"), "{}", stderr(&dry));
+
+    let real = run_with_empty_global_config(fixture.path(), &["--commit"]).unwrap();
+    assert_eq!(real.status.code(), Some(3), "{}", stderr(&real));
+    assert!(
+        read(&fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\""),
+        "the version files must be untouched"
+    );
+}

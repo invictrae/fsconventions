@@ -112,6 +112,24 @@ struct ChangelogPlan {
 struct Validated {
     resolved: Resolved,
     changelog: Option<ChangelogPlan>,
+    staged: Vec<PathBuf>,
+    commit: Option<CommitIdentity>,
+    tag: Option<TagIdentity>,
+}
+
+type SigningOptions = gix::objs::signature::sign::Options;
+
+/// The commit identity and signing configuration resolved from git config.
+struct CommitIdentity {
+    author: gix::actor::Signature,
+    committer: gix::actor::Signature,
+    signing: Option<SigningOptions>,
+}
+
+/// The tagger identity and signing configuration resolved from git config.
+struct TagIdentity {
+    tagger: gix::actor::Signature,
+    signing: Option<SigningOptions>,
 }
 
 struct Context<'a> {
@@ -182,14 +200,8 @@ pub fn apply(
         let outcome = match step {
             Step::Version => run_version(&validated.resolved, loaded, &context, &mut *report),
             Step::Changelog => run_changelog(validated.changelog.as_ref(), &context, &mut *report),
-            Step::Commit => run_commit(
-                &validated.resolved,
-                loaded,
-                validated.changelog.as_ref(),
-                &context,
-                &mut *report,
-            ),
-            Step::Tag => run_tag(&context, &mut *report),
+            Step::Commit => run_commit(&validated, &context, &mut *report),
+            Step::Tag => run_tag(&validated, &context, &mut *report),
         };
         match outcome {
             Ok(()) => {
@@ -249,22 +261,39 @@ fn validate(
     if plan.steps.contains(&Step::Tag) {
         check_existing_tag(repository, plan)?;
     }
-    if plan.steps.contains(&Step::Commit) || plan.steps.contains(&Step::Tag) {
-        check_dirty(repository, loaded, package, &resolved, report)?;
+    let owned = owned_paths(loaded, package, &resolved);
+    let needs_git = plan
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Commit | Step::Tag));
+    if needs_git {
+        check_dirty(repository, &owned, report)?;
     }
     let changelog = if plan.steps.contains(&Step::Changelog) {
         Some(prepare_changelog(repository, loaded, package, plan, next)?)
     } else {
         None
     };
-    if plan.steps.contains(&Step::Commit)
-        && let Some(writer) = writer
-    {
-        check_staged(writer, &staged_paths(&resolved, changelog.as_ref(), loaded))?;
+    let staged = staged_paths(&resolved, changelog.as_ref(), loaded);
+    let mut commit = None;
+    let mut tag = None;
+    if needs_git {
+        let writer = writer.ok_or_else(repository_not_opened)?;
+        check_head(writer, plan)?;
+        if plan.steps.contains(&Step::Commit) {
+            commit = Some(prepare_commit(writer)?);
+            check_staged(writer, &owned)?;
+        }
+        if plan.steps.contains(&Step::Tag) {
+            tag = Some(prepare_tag(writer)?);
+        }
     }
     Ok(Validated {
         resolved,
         changelog,
+        staged,
+        commit,
+        tag,
     })
 }
 
@@ -497,10 +526,7 @@ fn prepare_changelog(
     plan: &Plan,
     next: &Version,
 ) -> Result<ChangelogPlan, Error> {
-    let relative = package
-        .changelog
-        .clone()
-        .unwrap_or_else(|| package.path.join("CHANGELOG.md"));
+    let relative = changelog_path(package);
     let path = loaded.root.join(&relative);
     let existing = match fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -537,6 +563,78 @@ fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
+fn repository_not_opened() -> Error {
+    Error::Environment("the release repository was not opened".to_owned())
+}
+
+fn check_head(writer: &gix::Repository, plan: &Plan) -> Result<(), Error> {
+    let planned = gix::ObjectId::from_hex(plan.head.as_bytes()).map_err(|error| {
+        Error::Repository(format!("invalid planned HEAD `{}`: {error}", plan.head))
+    })?;
+    let head = writer
+        .head_id()
+        .map_err(|error| git_error(&error))?
+        .detach();
+    if head == planned {
+        return Ok(());
+    }
+    Err(Error::Repository(format!(
+        "HEAD moved from {} to {}; rerun the release",
+        short(&plan.head),
+        short(&head.to_string())
+    )))
+}
+
+fn prepare_commit(writer: &gix::Repository) -> Result<CommitIdentity, Error> {
+    let author = writer
+        .author()
+        .transpose()
+        .map_err(|error| git_error(&error))?
+        .ok_or_else(missing_identity)?
+        .into();
+    let committer = writer
+        .committer()
+        .transpose()
+        .map_err(|error| git_error(&error))?
+        .ok_or_else(missing_identity)?
+        .into();
+    let signing = writer
+        .commit_signing_options_if_enabled()
+        .map_err(|error| {
+            Error::Environment(format!(
+                "failed to resolve the commit signing configuration: {error}"
+            ))
+        })?;
+    Ok(CommitIdentity {
+        author,
+        committer,
+        signing,
+    })
+}
+
+fn prepare_tag(writer: &gix::Repository) -> Result<TagIdentity, Error> {
+    let tagger = writer
+        .committer()
+        .transpose()
+        .map_err(|error| git_error(&error))?
+        .ok_or_else(missing_identity)?
+        .into();
+    let signing = if tag_signing(writer) {
+        Some(writer.commit_signing_options().map_err(|error| {
+            Error::Environment(format!(
+                "failed to resolve the tag signing configuration: {error}"
+            ))
+        })?)
+    } else {
+        None
+    };
+    Ok(TagIdentity { tagger, signing })
+}
+
+fn missing_identity() -> Error {
+    Error::Environment("no git identity; set user.name and user.email".to_owned())
+}
+
 fn check_existing_tag(repository: &Repository, plan: &Plan) -> Result<(), Error> {
     let Some(tag) = plan.tag.as_ref() else {
         return Ok(());
@@ -555,12 +653,9 @@ fn check_existing_tag(repository: &Repository, plan: &Plan) -> Result<(), Error>
 
 fn check_dirty(
     repository: &Repository,
-    loaded: &LoadedConfig,
-    package: &ResolvedPackage,
-    resolved: &Resolved,
+    owned: &BTreeSet<String>,
     report: Reporter<'_>,
 ) -> Result<(), Error> {
-    let owned = owned_paths(loaded, package, resolved);
     let dirty = repository
         .dirty_paths()
         .map_err(|error| crate::plan::history_error(&error))?;
@@ -569,7 +664,7 @@ fn check_dirty(
         let key = slash(&path);
         if owned.contains(&key) {
             report(&format!(
-                "note: {key} has uncommitted changes; included in the release commit"
+                "note: {key} has uncommitted changes (release-owned)"
             ));
         } else {
             outside.push(key);
@@ -620,36 +715,25 @@ fn slash(path: &Path) -> String {
 fn release_subject(plan: &Plan) -> Result<String, Error> {
     let next = next_version(plan)?;
     Ok(plan.current.as_ref().map_or_else(
-        || format!("chore(release): {} {next}", plan.package),
+        || format!("{} {next}", plan.package),
         |current| format!("chore(release): {} {current} -> {next}", plan.package),
     ))
 }
 
 fn run_commit(
-    resolved: &Resolved,
-    loaded: &LoadedConfig,
-    changelog: Option<&ChangelogPlan>,
+    validated: &Validated,
     context: &Context<'_>,
     report: Reporter<'_>,
 ) -> Result<(), Error> {
     let writer = writer(context)?;
-    let planned = gix::ObjectId::from_hex(context.plan.head.as_bytes()).map_err(|error| {
-        Error::Repository(format!(
-            "invalid planned HEAD `{}`: {error}",
-            context.plan.head
-        ))
-    })?;
+    let identity = validated
+        .commit
+        .as_ref()
+        .ok_or_else(|| Error::Repository("no release commit to create".to_owned()))?;
     let head = writer
         .head_id()
         .map_err(|error| git_error(&error))?
         .detach();
-    if head != planned {
-        return Err(Error::Repository(format!(
-            "HEAD moved from {} to {}; rerun the release",
-            short(&context.plan.head),
-            short(&head.to_string())
-        )));
-    }
     let subject = release_subject(context.plan)?;
     let commit = writer
         .find_commit(head)
@@ -669,13 +753,12 @@ fn run_commit(
         ));
         return Ok(());
     }
-    let paths = staged_paths(resolved, changelog, loaded);
     if context.plan.dry_run {
         report(&format!("would commit {subject}"));
         return Ok(());
     }
-    let tree = build_tree(writer, context.root, &tree, &paths)?;
-    let id = write_commit(writer, tree, head, &subject)?;
+    let tree = build_tree(writer, context.root, &tree, &validated.staged)?;
+    let id = write_commit(writer, tree, head, &subject, identity)?;
     refresh_index(writer, tree)?;
     report(&format!("committed {}", short(&id)));
     Ok(())
@@ -715,19 +798,33 @@ fn build_tree(
     head_tree: &gix::ObjectId,
     paths: &[PathBuf],
 ) -> Result<gix::ObjectId, Error> {
-    let mut editor = writer
-        .edit_tree(*head_tree)
+    let tree = writer
+        .find_tree(*head_tree)
         .map_err(|error| git_error(&error))?;
+    let mut editor = tree.edit().map_err(|error| git_error(&error))?;
     for path in paths {
         let key = slash(path);
-        match fs::read(root.join(path)) {
+        let absolute = root.join(path);
+        let kind = tree
+            .lookup_entry_by_path(key.as_str())
+            .map_err(|error| git_error(&error))?
+            .map_or(gix::objs::tree::EntryKind::Blob, |entry| {
+                entry.mode().kind()
+            });
+        let contents = if kind == gix::objs::tree::EntryKind::Link {
+            fs::read_link(&absolute)
+                .map(|target| target.to_string_lossy().replace('\\', "/").into_bytes())
+        } else {
+            fs::read(&absolute)
+        };
+        match contents {
             Ok(bytes) => {
                 let blob = writer
                     .write_blob(bytes)
                     .map_err(|error| git_error(&error))?
                     .detach();
                 editor
-                    .upsert(key.as_str(), gix::objs::tree::EntryKind::Blob, blob)
+                    .upsert(key.as_str(), kind, blob)
                     .map_err(|error| git_error(&error))?;
             }
             Err(source) if source.kind() == ErrorKind::NotFound => {
@@ -750,31 +847,19 @@ fn write_commit(
     tree: gix::ObjectId,
     head: gix::ObjectId,
     subject: &str,
+    identity: &CommitIdentity,
 ) -> Result<String, Error> {
-    let author = writer
-        .author()
-        .transpose()
-        .map_err(|error| git_error(&error))?
-        .ok_or_else(missing_identity)?;
-    let committer = writer
-        .committer()
-        .transpose()
-        .map_err(|error| git_error(&error))?
-        .ok_or_else(missing_identity)?;
     let commit = gix::objs::Commit {
         tree,
         parents: vec![head].into(),
-        author: author.into(),
-        committer: committer.into(),
+        author: identity.author.clone(),
+        committer: identity.committer.clone(),
         encoding: None,
         message: format!("{subject}\n").into(),
         extra_headers: Vec::new(),
     };
-    let commit = match writer
-        .commit_signing_options_if_enabled()
-        .map_err(|error| git_error(&error))?
-    {
-        Some(options) => commit.sign(options).map_err(|error| {
+    let commit = match &identity.signing {
+        Some(options) => commit.sign(options.clone()).map_err(|error| {
             Error::Environment(format!("failed to sign the release commit: {error}"))
         })?,
         None => commit,
@@ -793,13 +878,9 @@ fn write_commit(
     )
     .with_deref(true);
     writer
-        .edit_references_as([edit], Some(committer))
+        .edit_references([edit])
         .map_err(|error| git_error(&error))?;
     Ok(id.to_string())
-}
-
-fn missing_identity() -> Error {
-    Error::Environment("no git identity; set user.name and user.email".to_owned())
 }
 
 fn refresh_index(writer: &gix::Repository, tree: gix::ObjectId) -> Result<(), Error> {
@@ -813,7 +894,7 @@ fn refresh_index(writer: &gix::Repository, tree: gix::ObjectId) -> Result<(), Er
     Ok(())
 }
 
-fn check_staged(writer: &gix::Repository, owned: &[PathBuf]) -> Result<(), Error> {
+fn check_staged(writer: &gix::Repository, owned: &BTreeSet<String>) -> Result<(), Error> {
     let Some(index) = writer.try_index().map_err(|error| git_error(&error))? else {
         return Ok(());
     };
@@ -822,7 +903,6 @@ fn check_staged(writer: &gix::Repository, owned: &[PathBuf]) -> Result<(), Error
         .map_err(|error| git_error(&error))?;
     let before = entries_map(&head);
     let after = entries_map(&index);
-    let owned: BTreeSet<String> = owned.iter().map(|path| slash(path)).collect();
     let mut outside: BTreeSet<&String> = BTreeSet::new();
     for (path, entry) in &after {
         if before.get(path) != Some(entry) && !owned.contains(path) {
@@ -856,8 +936,16 @@ fn entries_map(
         .collect()
 }
 
-fn run_tag(context: &Context<'_>, report: Reporter<'_>) -> Result<(), Error> {
+fn run_tag(
+    validated: &Validated,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
     let writer = writer(context)?;
+    let identity = validated
+        .tag
+        .as_ref()
+        .ok_or_else(|| Error::Repository("no release tag to create".to_owned()))?;
     let name = context
         .plan
         .tag
@@ -872,28 +960,19 @@ fn run_tag(context: &Context<'_>, report: Reporter<'_>) -> Result<(), Error> {
         .head_id()
         .map_err(|error| git_error(&error))?
         .detach();
-    let tagger = writer
-        .committer()
-        .transpose()
-        .map_err(|error| git_error(&error))?
-        .ok_or_else(missing_identity)?;
     let tag = gix::objs::Tag {
         target,
         target_kind: gix::objs::Kind::Commit,
         name: name.as_str().into(),
-        tagger: Some(tagger.into()),
+        tagger: Some(identity.tagger.clone()),
         message: format!("{} {next}\n", context.plan.package).into(),
         signature: None,
     };
-    let tag = if tag_signing(writer) {
-        let options = writer.commit_signing_options().map_err(|error| {
+    let tag = match &identity.signing {
+        Some(options) => tag.sign(options.clone()).map_err(|error| {
             Error::Environment(format!("failed to sign the release tag: {error}"))
-        })?;
-        tag.sign(options).map_err(|error| {
-            Error::Environment(format!("failed to sign the release tag: {error}"))
-        })?
-    } else {
-        tag
+        })?,
+        None => tag,
     };
     let id = writer
         .write_object(&tag)

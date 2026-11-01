@@ -75,7 +75,11 @@ It prints `api 1.2.3 -> 1.3.0 (minor)`, `api -> 0.1.0 (minor)` on a first releas
 
 fsversion writes the next version to the manifest and every `[[version.packages.files]]` target. A target is a TOML key, a JSON key, or a regex with one capture group. It trusts the manifest version; if there is no manifest, it trusts the first target. Every target must already hold the tag version or the next one. It also rewrites this package's entry in Cargo.lock and its npm lockfiles, without touching dependency versions. `write-version = false` skips these writes.
 
-`--commit` stages the files this run owns and creates `chore(release): api 1.2.3 -> 1.3.0`, using the repository's git identity and signing configuration; hooks never run. Paths outside the release-owned set must be clean, while owned paths with uncommitted changes are noted and committed. `--tag` creates an annotated tag named by the template with the message `api 1.3.0`, signs it when `tag.gpgSign` is set, and requires `--commit`. A moved `HEAD` or an existing target tag stops the run before it writes. A rerun after a failure skips the commit that already exists and finishes the remaining steps.
+`--commit` puts the files this run changed into one commit, `chore(release): api 1.2.3 -> 1.3.0`. A first release commits as `api 0.1.0`. The commit takes its author, committer, and signature from your git config, and runs no hooks.
+
+Everything outside the release files must be clean. The release files are the targets, the lockfiles, and the changelog. fsversion reports a changed release file and commits it when this run stages it. A moved `HEAD` or an existing tag stops the run before it writes anything.
+
+`--tag` creates an annotated tag named by the template with the message `api 1.3.0`, and signs it when `tag.gpgSign` is set. `--tag` requires `--commit`. When a run fails, run the same command again. It skips the commit that exists and finishes the remaining steps.
 
 The current version is the greatest reachable tag matching `[version].tag-template`. A `feat` bumps minor, `fix` patch, and a breaking change major (minor on `0.y.z`); everything else bumps nothing, and reverts cancel their targets.
 
