@@ -276,7 +276,7 @@ pub struct ResolvedPackage {
     pub name: String,
     /// Repository-root-relative directory; empty for the repository root.
     pub path: PathBuf,
-    /// Absolute package directory.
+    /// Package directory, resolved against the repository root.
     pub directory: PathBuf,
 }
 
@@ -308,8 +308,13 @@ impl LoadedConfig {
             .map(|(index, package)| {
                 let directory = self.root.join(&package.path);
                 if !directory.is_dir() {
+                    let problem = if directory.exists() {
+                        "is not a directory"
+                    } else {
+                        "does not exist"
+                    };
                     return Err(config_error(format!(
-                        "version.packages[{index}].path: `{}` does not exist",
+                        "version.packages[{index}].path: `{}` {problem}",
                         package.path.display()
                     )));
                 }
@@ -438,7 +443,14 @@ impl Config {
                         package.path.display()
                     )));
                 }
-                if previous.starts_with(&package.path) || package.path.starts_with(previous) {
+                if previous.starts_with(&package.path) {
+                    return Err(config_error(format!(
+                        "{label}: `{}` is nested inside `{}`",
+                        previous.display(),
+                        package.path.display()
+                    )));
+                }
+                if package.path.starts_with(previous) {
                     return Err(config_error(format!(
                         "{label}: `{}` is nested inside `{}`",
                         package.path.display(),
@@ -1008,6 +1020,27 @@ path = "crates/web"
             .to_string();
         assert!(error.contains("version.packages[0].path"), "{error}");
         assert!(error.contains("crates/api"), "{error}");
+    }
+
+    #[test]
+    fn a_package_path_that_is_a_file_says_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join("crates"), "not a directory\n").unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            "[[version.packages]]\nname = \"api\"\npath = \"crates\"\n",
+        )
+        .unwrap();
+
+        let error = load(root, None)
+            .unwrap()
+            .packages()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not a directory"), "{error}");
+        assert!(error.contains("crates"), "{error}");
     }
 
     #[test]
