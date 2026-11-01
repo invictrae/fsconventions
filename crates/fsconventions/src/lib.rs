@@ -7,7 +7,7 @@ pub mod diagnostic;
 pub use commit::{CommitMessage, HeaderError, HeaderErrorKind, parse};
 pub use config::{
     BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, LoadedConfig, Manifest,
-    Package, Target, TargetFormat, TypeBump, VersionConfig, load,
+    Package, ResolvedPackage, Target, TargetFormat, TypeBump, VersionConfig, load,
 };
 pub use diagnostic::Diagnostic;
 

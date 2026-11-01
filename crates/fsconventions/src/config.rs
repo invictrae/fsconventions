@@ -1,6 +1,7 @@
 //! The optional `conventions.toml`: strict parse, defaults, and discovery.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -266,6 +267,60 @@ pub struct LoadedConfig {
     pub root: PathBuf,
     /// The file that was read, when one exists.
     pub path: Option<PathBuf>,
+}
+
+/// A package with its directory resolved against the repository root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPackage {
+    /// Unique package name.
+    pub name: String,
+    /// Repository-root-relative directory; empty for the repository root.
+    pub path: PathBuf,
+    /// Absolute package directory.
+    pub directory: PathBuf,
+}
+
+impl LoadedConfig {
+    /// Returns the declared packages, or the single root package when none are declared.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] naming the path when a declared package directory
+    /// is missing.
+    pub fn packages(&self) -> Result<Vec<ResolvedPackage>, Error> {
+        if self.config.version.packages.is_empty() {
+            return Ok(vec![ResolvedPackage {
+                name: self
+                    .root
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .unwrap_or("package")
+                    .to_owned(),
+                path: PathBuf::new(),
+                directory: self.root.clone(),
+            }]);
+        }
+        self.config
+            .version
+            .packages
+            .iter()
+            .enumerate()
+            .map(|(index, package)| {
+                let directory = self.root.join(&package.path);
+                if !directory.is_dir() {
+                    return Err(config_error(format!(
+                        "version.packages[{index}].path: `{}` does not exist",
+                        package.path.display()
+                    )));
+                }
+                Ok(ResolvedPackage {
+                    name: package.name.clone(),
+                    path: package.path.clone(),
+                    directory,
+                })
+            })
+            .collect()
+    }
 }
 
 impl Config {
@@ -841,6 +896,74 @@ regex = "VERSION: &str = \"([0-9.]+)\""
         assert_eq!(
             config.version.packages[0].files[0].format,
             TargetFormat::Regex
+        );
+    }
+
+    #[test]
+    fn packages_resolve_against_the_repository_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("crates/api")).unwrap();
+        fs::create_dir_all(root.join("crates/web")).unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            r#"
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages]]
+name = "web"
+path = "crates/web"
+"#,
+        )
+        .unwrap();
+
+        let packages = load(&root.join("crates/api"), None)
+            .unwrap()
+            .packages()
+            .unwrap();
+        assert_eq!(packages.len(), 2);
+        assert_eq!(packages[0].name, "api");
+        assert_eq!(packages[0].path, Path::new("crates/api"));
+        assert_eq!(packages[0].directory, root.join("crates/api"));
+        assert_eq!(packages[1].directory, root.join("crates/web"));
+    }
+
+    #[test]
+    fn a_missing_package_directory_names_the_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            "[[version.packages]]\nname = \"api\"\npath = \"crates/api\"\n",
+        )
+        .unwrap();
+
+        let error = load(root, None)
+            .unwrap()
+            .packages()
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version.packages[0].path"), "{error}");
+        assert!(error.contains("crates/api"), "{error}");
+    }
+
+    #[test]
+    fn a_config_without_packages_resolves_the_root_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+
+        let packages = load(root, None).unwrap().packages().unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].path, Path::new(""));
+        assert_eq!(packages[0].directory, root);
+        assert_eq!(
+            packages[0].name,
+            root.file_name().unwrap().to_str().unwrap()
         );
     }
 
