@@ -1,6 +1,6 @@
 //! Reads tags, remotes, and commit ranges through gix.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Errors produced while reading a repository.
@@ -18,9 +18,30 @@ pub enum Error {
     /// A gix operation failed.
     #[error("git error: {0}")]
     Git(String),
+    /// A worktree entry could not be read.
+    #[error("failed to read `{}`: {source}", path.display())]
+    Io {
+        /// The file or directory that could not be read.
+        path: PathBuf,
+        /// The underlying I/O error.
+        #[source]
+        source: std::io::Error,
+    },
     /// No reachable tag matches the requested version.
     #[error("{0}")]
     UnknownVersion(String),
+    /// The repository has no worktree.
+    #[error("this is a bare repository")]
+    BareRepository,
+    /// `HEAD` points at a commit instead of a branch.
+    #[error("HEAD is detached")]
+    DetachedHead,
+    /// A merge, rebase, cherry-pick, or revert is unfinished.
+    #[error("{0} is in progress")]
+    OperationInProgress(String),
+    /// `HEAD` names no commit.
+    #[error("{0}")]
+    UnknownRevision(String),
     /// Stored data could not be interpreted.
     #[error("{0}")]
     Invalid(String),
@@ -106,6 +127,68 @@ impl Repository {
         Ok(self.inner.head_id()?.detach().to_string())
     }
 
+    /// Returns the commit `HEAD` names after verifying the repository can release.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BareRepository`], [`Error::UnknownRevision`],
+    /// [`Error::DetachedHead`], or [`Error::OperationInProgress`] when the
+    /// repository state cannot start a release.
+    pub fn release_head(&self) -> Result<String, Error> {
+        if self.inner.is_bare() || self.inner.workdir().is_none() {
+            return Err(Error::BareRepository);
+        }
+        let head = self.inner.head()?;
+        if head.is_unborn() {
+            return Err(Error::UnknownRevision("HEAD has no commits".to_owned()));
+        }
+        if head.is_detached() {
+            return Err(Error::DetachedHead);
+        }
+        if let Some(operation) = self.in_progress() {
+            return Err(Error::OperationInProgress(operation.to_owned()));
+        }
+        Ok(head.id().ok_or_else(|| Error::UnknownRevision("HEAD has no commits".to_owned()))?.detach().to_string())
+    }
+
+    /// Returns the unfinished operation a repository carries, if any.
+    #[must_use]
+    pub fn in_progress(&self) -> Option<&'static str> {
+        let directory = self.inner.git_dir();
+        [
+            ("MERGE_HEAD", "a merge"),
+            ("CHERRY_PICK_HEAD", "a cherry-pick"),
+            ("REVERT_HEAD", "a revert"),
+            ("rebase-merge", "a rebase"),
+            ("rebase-apply", "a rebase"),
+        ]
+        .into_iter()
+        .find(|(path, _)| directory.join(path).exists())
+        .map(|(_, operation)| operation)
+    }
+
+    /// Returns whether the worktree matches `HEAD` and holds no untracked files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BareRepository`] without a worktree, [`Error::Io`] when a
+    /// directory cannot be read, and a gix error when a file cannot be hashed.
+    pub fn is_clean(&self) -> Result<bool, Error> {
+        let work_dir = self.inner.workdir().ok_or(Error::BareRepository)?;
+        let mut tracked = HashMap::new();
+        collect_tree(&self.inner.head_tree()?, Path::new(""), &mut tracked)?;
+        // shortcut: ignored files and submodule contents count as untracked, upgrade with gix status when it is available
+        let mut dirty = false;
+        walk_worktree(
+            work_dir,
+            Path::new(""),
+            self.inner.object_hash(),
+            &mut tracked,
+            &mut dirty,
+        )?;
+        Ok(!dirty && tracked.is_empty())
+    }
+
     /// Returns the ids of every commit reachable from `tip`.
     ///
     /// # Errors
@@ -184,6 +267,86 @@ impl Repository {
         }
         Ok(commits)
     }
+}
+
+/// Collects every blob in `tree`, keyed by its repository-relative path.
+fn collect_tree(
+    tree: &gix::Tree<'_>,
+    prefix: &Path,
+    tracked: &mut HashMap<PathBuf, gix::ObjectId>,
+) -> Result<(), Error> {
+    for entry in tree.iter() {
+        let entry = entry?;
+        let name = String::from_utf8_lossy(entry.filename().as_ref());
+        let path = prefix.join(name.as_ref());
+        match entry.kind() {
+            gix::objs::tree::EntryKind::Tree => {
+                let object = entry.id().object()?;
+                collect_tree(&object.try_into_tree()?, &path, tracked)?;
+            }
+            gix::objs::tree::EntryKind::Commit => {}
+            _ => {
+                tracked.insert(path, entry.object_id());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compares the worktree below `directory` with the tracked paths and reports untracked files.
+fn walk_worktree(
+    directory: &Path,
+    prefix: &Path,
+    hash_kind: gix::hash::Kind,
+    tracked: &mut HashMap<PathBuf, gix::ObjectId>,
+    dirty: &mut bool,
+) -> Result<(), Error> {
+    let entries = std::fs::read_dir(directory).map_err(|source| Error::Io {
+        path: directory.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| Error::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let name = entry.file_name();
+        if prefix.as_os_str().is_empty() && name == ".git" {
+            continue;
+        }
+        let path = prefix.join(&name);
+        let metadata = entry.metadata().map_err(|source| Error::Io {
+            path: entry.path(),
+            source,
+        })?;
+        if metadata.is_dir() {
+            walk_worktree(&entry.path(), &path, hash_kind, tracked, dirty)?;
+            continue;
+        }
+        let Some(expected) = tracked.remove(&path) else {
+            *dirty = true;
+            continue;
+        };
+        let data = match std::fs::read(entry.path()) {
+            Ok(data) => data,
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                *dirty = true;
+                continue;
+            }
+            Err(source) => {
+                return Err(Error::Io {
+                    path: entry.path(),
+                    source,
+                });
+            }
+        };
+        let actual = gix::objs::compute_hash(hash_kind, gix::objs::Kind::Blob, &data)
+            .map_err(|error| Error::Git(error.to_string()))?;
+        if actual != expected {
+            *dirty = true;
+        }
+    }
+    Ok(())
 }
 
 /// Returns whether `path` differs between `commit` and its first parent.

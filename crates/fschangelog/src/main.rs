@@ -223,28 +223,23 @@ fn config_error(error: &fsconventions::Error) -> CliError {
 }
 
 fn repository_error(error: &HistoryError) -> CliError {
-    match error {
-        HistoryError::NotARepository { .. } => CliError {
-            code: 1,
-            message: error.to_string(),
-        },
-        _ => CliError {
-            code: 3,
-            message: error.to_string(),
-        },
+    CliError {
+        code: history_code(error),
+        message: error.to_string(),
     }
 }
 
 fn section_error(error: &HistoryError) -> CliError {
+    CliError {
+        code: history_code(error),
+        message: error.to_string(),
+    }
+}
+
+fn history_code(error: &HistoryError) -> u8 {
     match error {
-        HistoryError::UnknownVersion(_) => CliError {
-            code: 1,
-            message: error.to_string(),
-        },
-        _ => CliError {
-            code: 3,
-            message: error.to_string(),
-        },
+        HistoryError::Git(_) | HistoryError::Io { .. } => 3,
+        _ => 1,
     }
 }
 
