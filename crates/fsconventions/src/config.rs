@@ -1,6 +1,6 @@
 //! The optional `conventions.toml`: strict parse, defaults, and discovery.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -348,6 +348,27 @@ impl Config {
                 return Err(config_error(format!("commit.{key}: must be at least 1")));
             }
         }
+        self.validate_sections()
+    }
+
+    fn validate_sections(&self) -> Result<(), Error> {
+        let mut mapped: HashMap<&str, usize> = HashMap::new();
+        for (index, section) in self.changelog.sections.iter().enumerate() {
+            for (type_index, kind) in section.types.iter().enumerate() {
+                if !self.commit.types.iter().any(|accepted| accepted == kind) {
+                    return Err(config_error(format!(
+                        "changelog.sections[{index}].types[{type_index}]: `{kind}` is not one of commit.types"
+                    )));
+                }
+                if let Some(previous) = mapped.insert(kind.as_str(), index)
+                    && previous != index
+                {
+                    return Err(config_error(format!(
+                        "changelog.sections[{index}].types[{type_index}]: `{kind}` already maps to changelog.sections[{previous}]"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -620,6 +641,40 @@ ignore-fixup-squash = false
         assert!(parse("[commit]\nscopes = [\"a(b)\"]\n").is_err());
         assert!(parse("[commit]\nscopes = [\"\"]\n").is_err());
         assert!(parse("[commit]\nheader-length = 0\n").is_err());
+    }
+
+    #[test]
+    fn a_mapped_type_must_be_an_accepted_commit_type() {
+        let error = parse(
+            r#"
+[[changelog.sections]]
+title = "Added"
+types = ["feat", "custom"]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("changelog.sections[0].types[1]"), "{error}");
+        assert!(error.contains("custom"), "{error}");
+    }
+
+    #[test]
+    fn a_type_maps_to_one_section() {
+        let error = parse(
+            r#"
+[[changelog.sections]]
+title = "Added"
+types = ["feat"]
+
+[[changelog.sections]]
+title = "Extra"
+types = ["feat"]
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("changelog.sections[1].types[0]"), "{error}");
+        assert!(error.contains("feat"), "{error}");
     }
 
     #[test]
