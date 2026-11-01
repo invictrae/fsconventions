@@ -95,18 +95,37 @@ fn run() -> Result<u8, CliError> {
     } else {
         println!("{}", plan.rendered_line());
     }
-    if options.verbose && !options.quiet {
-        explain(&plan);
+    if !options.quiet {
+        if options.verbose {
+            explain(&plan);
+        } else {
+            report_unmatched(&plan);
+        }
     }
     Ok(0)
+}
+
+fn report_unmatched(plan: &Plan) {
+    for committed in &plan.analysis.dispositions {
+        let Disposition::Revert(RevertOutcome::Unmatched { target }) = &committed.disposition
+        else {
+            continue;
+        };
+        let short = committed.sha.get(..7).unwrap_or(committed.sha.as_str());
+        if let Some(target) = target {
+            eprintln!("note: {short}: unmatched revert of {target}");
+        } else {
+            eprintln!("note: {short}: unmatched revert");
+        }
+    }
 }
 
 fn explain(plan: &Plan) {
     for committed in &plan.analysis.dispositions {
         let short = committed.sha.get(..7).unwrap_or(committed.sha.as_str());
         let description = match &committed.disposition {
-            Disposition::Bump { level, source } => format!("{level:?} ({source})"),
-            Disposition::Reverted { level, .. } => format!("reverted {level:?}"),
+            Disposition::Bump { level, source } => format!("{} ({source})", level.as_str()),
+            Disposition::Reverted { level, .. } => format!("reverted {}", level.as_str()),
             Disposition::Revert(RevertOutcome::Toggled { target }) => {
                 format!("revert toggles {target}")
             }

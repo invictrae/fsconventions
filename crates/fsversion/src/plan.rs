@@ -4,7 +4,7 @@ use fschangelog::{Commit, Repository};
 use fsconventions::{
     Analysis, Bump, CommitInput, Config, LoadedConfig, ResolvedPackage, TagTemplate,
 };
-use semver::{BuildMetadata, Version};
+use semver::Version;
 use serde::Serialize;
 
 use crate::Error;
@@ -137,11 +137,7 @@ pub fn plan(
     let next = match (&current, bump) {
         (_, Bump::None) => None,
         (Some(current), bump) => Some(bump.apply(current, config.version.breaking_pre_1)),
-        (None, _) => {
-            let mut first = config.version.first_version.clone();
-            first.build = BuildMetadata::EMPTY;
-            Some(first)
-        }
+        (None, _) => Some(config.version.first_version.clone()),
     };
     let tag = next.as_ref().map(|next| template.format(next));
     let steps = if next.is_some() && config.version.write_version {

@@ -162,6 +162,53 @@ fn an_unknown_package_exits_two() {
 }
 
 #[test]
+fn an_ignored_file_does_not_make_the_tree_dirty() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[(".gitignore", "target/\n"), ("src/lib.rs", "a\n")],
+        )
+        .unwrap();
+    fixture.tag("v1.0.0", 1).unwrap();
+    fixture
+        .commit_files("feat: grow\n", 2, &[("src/lib.rs", "ab\n")])
+        .unwrap();
+    fs::create_dir_all(fixture.path().join("target")).unwrap();
+    fs::write(fixture.path().join("target/artifact"), "ignored\n").unwrap();
+
+    let output = run(fixture.path(), &["--json"]).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(json["clean"], true);
+}
+
+#[test]
+fn an_unmatched_revert_is_reported() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files("chore: start\n", 1, &[("src/lib.rs", "a\n")])
+        .unwrap();
+    fixture.tag("v1.0.0", 1).unwrap();
+    fixture
+        .commit_files("feat: grow\n", 2, &[("src/lib.rs", "ab\n")])
+        .unwrap();
+    fixture
+        .commit_files(
+            "revert: feat: grow\n\nThis reverts commit deadbeefdeadbeef.\n",
+            3,
+            &[("src/lib.rs", "abc\n")],
+        )
+        .unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("1.1.0"));
+    assert!(stderr(&output).contains("unmatched revert"));
+}
+
+#[test]
 fn failures_emit_no_json() {
     let directory = tempfile::tempdir().unwrap();
     let output = run(directory.path(), &["--json"]).unwrap();
