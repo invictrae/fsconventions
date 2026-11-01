@@ -24,7 +24,40 @@ ignore-merge-commits = true
 ignore-fixup-squash = true
 ```
 
+The `[[changelog.sections]]` entries replace the default sections, which are Added, Changed, Deprecated, Removed, Fixed, and Security. Sections render in the order you declare them. A type belongs to one section and must also appear in `[commit].types`.
+
+```toml
+[[changelog.sections]]
+title = "Added"
+types = ["feat"]
+
+[[changelog.sections]]
+title = "Fixed"
+types = ["fix"]
+```
+
+Each `[[version.packages]]` entry declares a name, a directory relative to the repository root, and optionally its own manifest and changelog. Names and directories must be unique, and no directory may sit inside another. The directory must exist. A missing directory, a path that points outside the repository, or a repeated name or path stops the tool, and the error names the path that is wrong.
+
+```toml
+[[version.packages]]
+name = "api"
+path = "crates/api"
+changelog = "crates/api/CHANGELOG.md"
+```
+
+With no packages declared there is one package at the repository root.
+
 The nearest `conventions.toml` between the current directory and the repository root is used. `--config PATH` uses that file instead, and the file must be inside the repository.
+
+## Rendering changelogs
+
+`fschangelog` prints one Markdown section. By default that section holds the unreleased commits. Pass `--version` to render the release with that version instead.
+
+```sh
+fschangelog --package api --version 1.2.0 -o crates/api/CHANGELOG.md
+```
+
+A commit belongs to a package when it changes a file below that package's declared directory. Render each package into its own changelog file. Nothing is written at the repository root. Once several packages are declared you must pass `--package`, and an unknown name exits 2.
 
 ## Linting commit messages
 
