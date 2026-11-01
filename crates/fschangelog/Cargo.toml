@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 fsconventions.workspace = true
 gix.workspace = true
+ignore.workspace = true
 semver.workspace = true
 thiserror.workspace = true
 

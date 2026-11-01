@@ -181,15 +181,38 @@ impl Repository {
         let work_dir = self.inner.workdir().ok_or(Error::BareRepository)?;
         let mut tracked = HashMap::new();
         collect_tree(&self.inner.head_tree()?, Path::new(""), &mut tracked)?;
-        // shortcut: ignored files and submodule contents count as untracked, upgrade with gix status when it is available
+        let mut walk = ignore::WalkBuilder::new(work_dir);
+        walk.hidden(false)
+            .parents(false)
+            .git_global(false)
+            .require_git(false)
+            .filter_entry(|entry| entry.file_name() != ".git");
         let mut dirty = false;
-        walk_worktree(
-            work_dir,
-            Path::new(""),
-            self.inner.object_hash(),
-            &mut tracked,
-            &mut dirty,
-        )?;
+        for entry in walk.build() {
+            let entry = entry.map_err(|error| walk_error(&error, work_dir))?;
+            if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let path = entry
+                .path()
+                .strip_prefix(work_dir)
+                .unwrap_or_else(|_| entry.path());
+            let Some(expected) = tracked.remove(path) else {
+                dirty = true;
+                continue;
+            };
+            let data = read_entry(entry.path(), entry.path_is_symlink())?;
+            let Some(data) = data else {
+                dirty = true;
+                continue;
+            };
+            let actual =
+                gix::objs::compute_hash(self.inner.object_hash(), gix::objs::Kind::Blob, &data)
+                    .map_err(|error| Error::Git(error.to_string()))?;
+            if actual != expected {
+                dirty = true;
+            }
+        }
         Ok(!dirty && tracked.is_empty())
     }
 
@@ -297,60 +320,43 @@ fn collect_tree(
     Ok(())
 }
 
-/// Compares the worktree below `directory` with the tracked paths and reports untracked files.
-fn walk_worktree(
-    directory: &Path,
-    prefix: &Path,
-    hash_kind: gix::hash::Kind,
-    tracked: &mut HashMap<PathBuf, gix::ObjectId>,
-    dirty: &mut bool,
-) -> Result<(), Error> {
-    let entries = std::fs::read_dir(directory).map_err(|source| Error::Io {
-        path: directory.to_path_buf(),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| Error::Io {
-            path: directory.to_path_buf(),
-            source,
-        })?;
-        let name = entry.file_name();
-        if prefix.as_os_str().is_empty() && name == ".git" {
-            continue;
-        }
-        let path = prefix.join(&name);
-        let metadata = entry.metadata().map_err(|source| Error::Io {
-            path: entry.path(),
-            source,
-        })?;
-        if metadata.is_dir() {
-            walk_worktree(&entry.path(), &path, hash_kind, tracked, dirty)?;
-            continue;
-        }
-        let Some(expected) = tracked.remove(&path) else {
-            *dirty = true;
-            continue;
-        };
-        let data = match std::fs::read(entry.path()) {
-            Ok(data) => data,
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-                *dirty = true;
-                continue;
+/// Reads a worktree entry as a git blob, or `None` when the file has disappeared.
+fn read_entry(path: &Path, symlink: bool) -> Result<Option<Vec<u8>>, Error> {
+    if symlink {
+        return match std::fs::read_link(path) {
+            Ok(target) => {
+                let mut text = target.to_string_lossy().into_owned();
+                #[cfg(windows)]
+                {
+                    text = text.replace('\\', "/");
+                }
+                Ok(Some(text.into_bytes()))
             }
-            Err(source) => {
-                return Err(Error::Io {
-                    path: entry.path(),
-                    source,
-                });
-            }
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(Error::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
         };
-        let actual = gix::objs::compute_hash(hash_kind, gix::objs::Kind::Blob, &data)
-            .map_err(|error| Error::Git(error.to_string()))?;
-        if actual != expected {
-            *dirty = true;
-        }
     }
-    Ok(())
+    match std::fs::read(path) {
+        Ok(data) => Ok(Some(data)),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(Error::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn walk_error(error: &ignore::Error, root: &Path) -> Error {
+    error.io_error().map_or_else(
+        || Error::Invalid(error.to_string()),
+        |source| Error::Io {
+            path: root.to_path_buf(),
+            source: std::io::Error::new(source.kind(), source.to_string()),
+        },
+    )
 }
 
 /// Returns whether `path` differs between `commit` and its first parent.
