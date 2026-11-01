@@ -128,6 +128,67 @@ impl Fixture {
         Ok(())
     }
 
+    /// Appends `text` to the repository's local configuration.
+    pub fn config(&self, text: &str) -> Result<(), Box<dyn Error>> {
+        let path = self.dir.path().join(".git/config");
+        let mut file = fs::OpenOptions::new().append(true).open(path)?;
+        writeln!(file, "{text}")?;
+        Ok(())
+    }
+
+    /// Opens the repository again so the test sees writes made by another process.
+    pub fn repo(&self) -> Result<gix::Repository, Box<dyn Error>> {
+        Ok(gix::open(self.dir.path())?)
+    }
+
+    /// Writes a commit on a side branch that the release never sees.
+    pub fn stray_commit(
+        &self,
+        message: &str,
+        seconds: i64,
+    ) -> Result<gix::ObjectId, Box<dyn Error>> {
+        let tree = self.repo.write_object(gix::objs::Tree::default())?.detach();
+        let time = format!("{seconds} +0000");
+        let signature = SignatureRef {
+            name: BStr::new("Fixture"),
+            email: BStr::new("fixture@example.com"),
+            time: time.as_str(),
+        };
+        let id = self.repo.commit_as(
+            signature,
+            signature,
+            "refs/heads/stray",
+            message,
+            tree,
+            std::iter::empty::<gix::ObjectId>(),
+        )?;
+        Ok(id.detach())
+    }
+
+    /// Tags `target` with an annotated tag without moving `HEAD`.
+    pub fn tag_object(
+        &self,
+        name: &str,
+        target: gix::ObjectId,
+        seconds: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        let time = format!("{seconds} +0000");
+        let signature = SignatureRef {
+            name: BStr::new("Fixture"),
+            email: BStr::new("fixture@example.com"),
+            time: time.as_str(),
+        };
+        self.repo.tag(
+            name,
+            target,
+            gix::objs::Kind::Commit,
+            Some(signature),
+            format!("{name}\n"),
+            PreviousValue::MustNotExist,
+        )?;
+        Ok(())
+    }
+
     /// Detaches `HEAD` at the current commit.
     pub fn detach(&self) -> Result<(), Box<dyn Error>> {
         let head = self.head.ok_or("fixture has no commit")?;

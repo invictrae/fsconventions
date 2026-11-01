@@ -178,6 +178,18 @@ impl Repository {
     /// Returns [`Error::BareRepository`] without a worktree, [`Error::Io`] when a
     /// directory cannot be read, and a gix error when a file cannot be hashed.
     pub fn is_clean(&self) -> Result<bool, Error> {
+        Ok(self.dirty_paths()?.is_empty())
+    }
+
+    /// Returns every worktree path that differs from `HEAD`, including untracked files.
+    ///
+    /// Ignored files never count. Paths are relative to the worktree root and sorted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BareRepository`] without a worktree, [`Error::Io`] when a
+    /// directory cannot be read, and a gix error when a file cannot be hashed.
+    pub fn dirty_paths(&self) -> Result<Vec<PathBuf>, Error> {
         let work_dir = self.inner.workdir().ok_or(Error::BareRepository)?;
         let mut tracked = HashMap::new();
         collect_tree(&self.inner.head_tree()?, Path::new(""), &mut tracked)?;
@@ -187,7 +199,7 @@ impl Repository {
             .git_global(false)
             .require_git(false)
             .filter_entry(|entry| entry.file_name() != ".git");
-        let mut dirty = false;
+        let mut dirty = Vec::new();
         for entry in walk.build() {
             let entry = entry.map_err(|error| walk_error(&error, work_dir))?;
             if entry.file_type().is_some_and(|kind| kind.is_dir()) {
@@ -198,19 +210,21 @@ impl Repository {
                 .strip_prefix(work_dir)
                 .unwrap_or_else(|_| entry.path());
             let Some(expected) = tracked.remove(path) else {
-                dirty = true;
+                dirty.push(path.to_path_buf());
                 continue;
             };
             let data = read_entry(entry.path(), entry.path_is_symlink())?;
             let Some(data) = data else {
-                dirty = true;
+                dirty.push(path.to_path_buf());
                 continue;
             };
             if !matches_blob(self.inner.object_hash(), &expected, &data)? {
-                dirty = true;
+                dirty.push(path.to_path_buf());
             }
         }
-        Ok(!dirty && tracked.is_empty())
+        dirty.extend(tracked.into_keys());
+        dirty.sort();
+        Ok(dirty)
     }
 
     /// Returns the ids of every commit reachable from `tip`.

@@ -684,3 +684,380 @@ regex = '''(?m)^const Version = "([0-9.]+)"$'''
     );
     assert!(stderr(&output).contains("wrote api/version.go"));
 }
+
+/// A root package named `demo` with a Cargo manifest and a lockfile at `v1.0.0`.
+fn release_repository() -> Result<common::Fixture, Box<dyn Error>> {
+    let mut fixture = common::Fixture::init()?;
+    fixture.commit_files(
+        "chore: start\n",
+        1,
+        &[
+            (
+                "conventions.toml",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n",
+            ),
+            (
+                "Cargo.toml",
+                "# keep this comment\n[package]\nname = \"demo\"\nversion = \"1.0.0\" # keep in sync\nedition = \"2021\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn a() {}\n"),
+        ],
+    )?;
+    fixture.tag("v1.0.0", 1)?;
+    fixture.commit_files(
+        "feat: grow\n",
+        2,
+        &[("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
+    )?;
+    Ok(fixture)
+}
+
+fn with_identity(fixture: common::Fixture) -> Result<common::Fixture, Box<dyn Error>> {
+    fixture.config("[user]\n\tname = Release Bot\n\temail = bot@example.com\n")?;
+    Ok(fixture)
+}
+
+fn head(fixture: &common::Fixture) -> Result<gix::ObjectId, Box<dyn Error>> {
+    Ok(fixture.repo()?.head_id()?.detach())
+}
+
+#[test]
+fn commit_creates_one_release_commit_with_the_configured_identity() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    let parent = head(&fixture).unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let repo = fixture.repo().unwrap();
+    let commit = repo.head_commit().unwrap();
+    assert_eq!(
+        commit.message_raw().unwrap().to_string(),
+        "chore(release): demo 1.0.0 -> 1.1.0\n"
+    );
+    assert_eq!(
+        commit.parent_ids().map(gix::Id::detach).collect::<Vec<_>>(),
+        vec![parent]
+    );
+    let author = commit.author().unwrap();
+    assert_eq!(author.name.to_string(), "Release Bot");
+    assert_eq!(author.email.to_string(), "bot@example.com");
+    let committer = commit.committer().unwrap();
+    assert_eq!(committer.name.to_string(), "Release Bot");
+    let entry = commit
+        .tree()
+        .unwrap()
+        .lookup_entry_by_path("Cargo.toml")
+        .unwrap()
+        .unwrap();
+    let blob = repo.find_blob(entry.object_id()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&blob.data).contains("version = \"1.1.0\""),
+        "{}",
+        String::from_utf8_lossy(&blob.data)
+    );
+    assert!(
+        stderr(&output).contains("committed "),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn tag_is_annotated_and_carries_the_package_and_version() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+
+    let output = run(fixture.path(), &["--commit", "--tag"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let repo = fixture.repo().unwrap();
+    let head = repo.head_id().unwrap().detach();
+    let id = repo.rev_parse_single("refs/tags/v1.1.0").unwrap().detach();
+    let tag = repo.find_tag(id).unwrap();
+    assert_eq!(tag.target_id().unwrap().detach(), head);
+    assert_eq!(tag.decode().unwrap().message.to_string(), "demo 1.1.0\n");
+    assert!(
+        stderr(&output).contains("tagged v1.1.0"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn tag_without_commit_exits_two() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+
+    let output = run(fixture.path(), &["--tag"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("--tag requires --commit"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_config_disabled_step_makes_its_flag_exit_two() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fs::write(
+        fixture.path().join("conventions.toml"),
+        "[version]\ncommit = false\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("version.commit"),
+        "{}",
+        stderr(&output)
+    );
+
+    fs::write(
+        fixture.path().join("conventions.toml"),
+        "[version]\ntag = false\n",
+    )
+    .unwrap();
+    let output = run(fixture.path(), &["--commit", "--tag"]).unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("version.tag"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_moved_head_fails_the_commit_step() {
+    let mut fixture = with_identity(release_repository().unwrap()).unwrap();
+    let loaded = fsconventions::load(fixture.path(), None).unwrap();
+    let packages = loaded.packages().unwrap();
+    let repository = fschangelog::Repository::discover(fixture.path()).unwrap();
+    let plan = fsversion::plan(
+        &repository,
+        &loaded,
+        &packages[0],
+        fsversion::Request {
+            steps: vec![fsversion::Step::Commit],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fixture
+        .commit_files(
+            "fix: land meanwhile\n",
+            3,
+            &[(
+                "src/lib.rs",
+                "pub fn a() {}\npub fn b() {}\npub fn c() {}\n",
+            )],
+        )
+        .unwrap();
+
+    let failure = fsversion::apply(
+        &repository,
+        &loaded,
+        &packages[0],
+        &plan,
+        false,
+        &mut |_| {},
+    )
+    .unwrap_err();
+
+    assert_eq!(failure.code(), 1);
+    assert!(
+        failure.message().contains("HEAD moved"),
+        "{}",
+        failure.message()
+    );
+}
+
+#[test]
+fn an_existing_target_tag_fails_before_any_write() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    let stray = fixture.stray_commit("chore: elsewhere\n", 5).unwrap();
+    fixture.tag_object("v1.1.0", stray, 5).unwrap();
+    let before = head(&fixture).unwrap();
+
+    let output = run(fixture.path(), &["--commit", "--tag"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("already exists"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        read(&fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\"")
+    );
+    assert_eq!(head(&fixture).unwrap(), before);
+}
+
+#[test]
+fn a_dirty_path_outside_the_release_paths_exits_one() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    let before = head(&fixture).unwrap();
+    fs::write(
+        fixture.path().join("src/lib.rs"),
+        "pub fn a() {}\npub fn b() {}\npub fn c() {}\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("src/lib.rs"),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(head(&fixture).unwrap(), before);
+    assert!(
+        read(&fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\"")
+    );
+}
+
+#[test]
+fn a_dirty_owned_path_is_noted_and_committed() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fs::write(
+        fixture.path().join("Cargo.toml"),
+        "# local edit\n[package]\nname = \"demo\"\nversion = \"1.0.0\" # keep in sync\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("Cargo.toml has uncommitted changes"),
+        "{}",
+        stderr(&output)
+    );
+    let repo = fixture.repo().unwrap();
+    let commit = repo.head_commit().unwrap();
+    let entry = commit
+        .tree()
+        .unwrap()
+        .lookup_entry_by_path("Cargo.toml")
+        .unwrap()
+        .unwrap();
+    let blob = repo.find_blob(entry.object_id()).unwrap();
+    let manifest = String::from_utf8_lossy(&blob.data);
+    assert!(manifest.starts_with("# local edit\n"), "{manifest}");
+    assert!(manifest.contains("version = \"1.1.0\""), "{manifest}");
+}
+
+#[test]
+fn commit_signing_follows_the_git_configuration() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fixture
+        .config("[commit]\n\tgpgSign = true\n[gpg]\n\tprogram = /nonexistent/gpg-that-is-not-installed\n")
+        .unwrap();
+    let before = head(&fixture).unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert_eq!(head(&fixture).unwrap(), before);
+}
+
+#[test]
+fn tag_signing_follows_the_git_configuration() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fixture
+        .config(
+            "[tag]\n\tgpgSign = true\n[gpg]\n\tprogram = /nonexistent/gpg-that-is-not-installed\n",
+        )
+        .unwrap();
+
+    let output = run(fixture.path(), &["--commit", "--tag"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("wrote Cargo.toml"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.path().join(".git/refs/tags/v1.1.0").exists());
+}
+
+#[test]
+fn a_rerun_after_a_failed_tag_completes_without_duplicating_the_commit() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    let lock = fixture.path().join(".git/refs/tags/v1.1.0.lock");
+    fs::write(&lock, "").unwrap();
+
+    let first = run(fixture.path(), &["--commit", "--tag"]).unwrap();
+
+    assert_eq!(first.status.code(), Some(3), "{}", stderr(&first));
+    fs::remove_file(&lock).unwrap();
+    let second = run(fixture.path(), &["--commit", "--tag"]).unwrap();
+    assert!(second.status.success(), "{}", stderr(&second));
+    let repo = fixture.repo().unwrap();
+    let head = repo.head_id().unwrap().detach();
+    let history: Vec<String> = repo
+        .rev_walk([head])
+        .all()
+        .unwrap()
+        .map(|info| info.unwrap().id.to_string())
+        .collect();
+    assert_eq!(history.len(), 3, "{history:?}");
+    assert_eq!(
+        repo.head_commit()
+            .unwrap()
+            .message_raw()
+            .unwrap()
+            .to_string(),
+        "chore(release): demo 1.0.0 -> 1.1.0\n"
+    );
+    let id = repo.rev_parse_single("refs/tags/v1.1.0").unwrap().detach();
+    assert_eq!(
+        repo.find_tag(id).unwrap().target_id().unwrap().detach(),
+        head
+    );
+}
+
+#[test]
+fn dry_run_reports_the_commit_and_tag_without_writing() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    let before = head(&fixture).unwrap();
+
+    let output = run(fixture.path(), &["--commit", "--tag", "--dry-run"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("would commit chore(release): demo 1.0.0 -> 1.1.0"),
+        "{diagnostics}"
+    );
+    assert!(diagnostics.contains("would tag v1.1.0"), "{diagnostics}");
+    assert_eq!(head(&fixture).unwrap(), before);
+    assert!(!fixture.path().join(".git/refs/tags/v1.1.0").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_release_commit_runs_no_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    let hook = fixture.path().join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut permissions = fs::metadata(&hook).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&hook, permissions).unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+}

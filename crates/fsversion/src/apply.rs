@@ -1,9 +1,13 @@
 //! Applies the version and changelog steps of the release transaction.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+
+use gix::bstr::ByteSlice;
+use gix::refs::transaction::PreviousValue;
 
 use fschangelog::Repository;
 use fsconventions::{LoadedConfig, Manifest, ResolvedPackage, TargetFormat};
@@ -114,6 +118,13 @@ struct Context<'a> {
     root: &'a Path,
     plan: &'a Plan,
     verbose: bool,
+    writer: Option<&'a gix::Repository>,
+}
+
+fn writer<'a>(context: &Context<'a>) -> Result<&'a gix::Repository, Error> {
+    context
+        .writer
+        .ok_or_else(|| Error::Environment("the release repository was not opened".to_owned()))
 }
 
 /// Runs the planned steps, writing every file through a sibling temporary file.
@@ -134,7 +145,28 @@ pub fn apply(
     report: Reporter<'_>,
 ) -> Result<(), Failure> {
     let mut remaining = plan.steps.clone();
-    let validated = validate(repository, loaded, package, plan).map_err(|error| Failure {
+    let writer = if plan
+        .steps
+        .iter()
+        .any(|step| matches!(step, Step::Commit | Step::Tag))
+    {
+        Some(open_writer(&loaded.root).map_err(|error| Failure {
+            error,
+            completed: Vec::new(),
+            remaining: remaining.clone(),
+        })?)
+    } else {
+        None
+    };
+    let validated = validate(
+        repository,
+        loaded,
+        package,
+        plan,
+        writer.as_ref(),
+        &mut *report,
+    )
+    .map_err(|error| Failure {
         error,
         completed: Vec::new(),
         remaining: remaining.clone(),
@@ -143,12 +175,21 @@ pub fn apply(
         root: &loaded.root,
         plan,
         verbose,
+        writer: writer.as_ref(),
     };
     let mut completed = Vec::new();
     while let Some(step) = remaining.first().copied() {
         let outcome = match step {
-            Step::Version => run_version(&validated.resolved, loaded, &context, report),
-            Step::Changelog => run_changelog(validated.changelog.as_ref(), &context, report),
+            Step::Version => run_version(&validated.resolved, loaded, &context, &mut *report),
+            Step::Changelog => run_changelog(validated.changelog.as_ref(), &context, &mut *report),
+            Step::Commit => run_commit(
+                &validated.resolved,
+                loaded,
+                validated.changelog.as_ref(),
+                &context,
+                &mut *report,
+            ),
+            Step::Tag => run_tag(&context, &mut *report),
         };
         match outcome {
             Ok(()) => {
@@ -172,6 +213,8 @@ fn validate(
     loaded: &LoadedConfig,
     package: &ResolvedPackage,
     plan: &Plan,
+    writer: Option<&gix::Repository>,
+    report: Reporter<'_>,
 ) -> Result<Validated, Error> {
     let Some(next) = plan.next.as_ref() else {
         return Err(Error::Repository(format!(
@@ -203,11 +246,22 @@ fn validate(
             )?;
         }
     }
+    if plan.steps.contains(&Step::Tag) {
+        check_existing_tag(repository, plan)?;
+    }
+    if plan.steps.contains(&Step::Commit) || plan.steps.contains(&Step::Tag) {
+        check_dirty(repository, loaded, package, &resolved, report)?;
+    }
     let changelog = if plan.steps.contains(&Step::Changelog) {
         Some(prepare_changelog(repository, loaded, package, plan, next)?)
     } else {
         None
     };
+    if plan.steps.contains(&Step::Commit)
+        && let Some(writer) = writer
+    {
+        check_staged(writer, &staged_paths(&resolved, changelog.as_ref(), loaded))?;
+    }
     Ok(Validated {
         resolved,
         changelog,
@@ -468,6 +522,395 @@ fn prepare_changelog(
         fragment: rendered.text,
         linked: rendered.linked,
     })
+}
+
+fn open_writer(root: &Path) -> Result<gix::Repository, Error> {
+    gix::open(root)
+        .map_err(|error| Error::Environment(format!("failed to open the repository: {error}")))
+}
+
+fn git_error(error: &gix::Error) -> Error {
+    Error::Environment(format!("git error: {error}"))
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+fn check_existing_tag(repository: &Repository, plan: &Plan) -> Result<(), Error> {
+    let Some(tag) = plan.tag.as_ref() else {
+        return Ok(());
+    };
+    let tags = repository
+        .tags()
+        .map_err(|error| crate::plan::history_error(&error))?;
+    if let Some(existing) = tags.iter().find(|existing| &existing.name == tag) {
+        return Err(Error::Repository(format!(
+            "tag `{tag}` already exists at {}; delete it or release another version",
+            short(&existing.commit)
+        )));
+    }
+    Ok(())
+}
+
+fn check_dirty(
+    repository: &Repository,
+    loaded: &LoadedConfig,
+    package: &ResolvedPackage,
+    resolved: &Resolved,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    let owned = owned_paths(loaded, package, resolved);
+    let dirty = repository
+        .dirty_paths()
+        .map_err(|error| crate::plan::history_error(&error))?;
+    let mut outside = Vec::new();
+    for path in dirty {
+        let key = slash(&path);
+        if owned.contains(&key) {
+            report(&format!(
+                "note: {key} has uncommitted changes; included in the release commit"
+            ));
+        } else {
+            outside.push(key);
+        }
+    }
+    if outside.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Repository(format!(
+        "uncommitted changes outside the release paths: {}",
+        outside.join(", ")
+    )))
+}
+
+fn owned_paths(
+    loaded: &LoadedConfig,
+    package: &ResolvedPackage,
+    resolved: &Resolved,
+) -> BTreeSet<String> {
+    let mut owned: BTreeSet<String> = resolved
+        .targets
+        .iter()
+        .map(|target| slash(&target.relative))
+        .collect();
+    if loaded.config.version.write_version {
+        if let Some(lock) = &resolved.cargo_lock {
+            owned.insert(slash(relative(loaded.root.as_path(), lock)));
+        }
+        for lock in &resolved.npm_locks {
+            owned.insert(slash(relative(loaded.root.as_path(), lock)));
+        }
+    }
+    owned.insert(slash(&changelog_path(package)));
+    owned
+}
+
+fn changelog_path(package: &ResolvedPackage) -> PathBuf {
+    package
+        .changelog
+        .clone()
+        .unwrap_or_else(|| package.path.join("CHANGELOG.md"))
+}
+
+fn slash(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn release_subject(plan: &Plan) -> Result<String, Error> {
+    let next = next_version(plan)?;
+    Ok(plan.current.as_ref().map_or_else(
+        || format!("chore(release): {} {next}", plan.package),
+        |current| format!("chore(release): {} {current} -> {next}", plan.package),
+    ))
+}
+
+fn run_commit(
+    resolved: &Resolved,
+    loaded: &LoadedConfig,
+    changelog: Option<&ChangelogPlan>,
+    context: &Context<'_>,
+    report: Reporter<'_>,
+) -> Result<(), Error> {
+    let writer = writer(context)?;
+    let planned = gix::ObjectId::from_hex(context.plan.head.as_bytes()).map_err(|error| {
+        Error::Repository(format!(
+            "invalid planned HEAD `{}`: {error}",
+            context.plan.head
+        ))
+    })?;
+    let head = writer
+        .head_id()
+        .map_err(|error| git_error(&error))?
+        .detach();
+    if head != planned {
+        return Err(Error::Repository(format!(
+            "HEAD moved from {} to {}; rerun the release",
+            short(&context.plan.head),
+            short(&head.to_string())
+        )));
+    }
+    let subject = release_subject(context.plan)?;
+    let commit = writer
+        .find_commit(head)
+        .map_err(|error| git_error(&error))?;
+    let tree = commit
+        .tree_id()
+        .map_err(|error| git_error(&error))?
+        .detach();
+    let message = commit.message_raw().map_err(|error| git_error(&error))?;
+    if message.trim_end() == gix::bstr::BStr::new(&subject) {
+        if !context.plan.dry_run {
+            refresh_index(writer, tree)?;
+        }
+        report(&format!(
+            "note: {} is already the release commit",
+            short(&context.plan.head)
+        ));
+        return Ok(());
+    }
+    let paths = staged_paths(resolved, changelog, loaded);
+    if context.plan.dry_run {
+        report(&format!("would commit {subject}"));
+        return Ok(());
+    }
+    let tree = build_tree(writer, context.root, &tree, &paths)?;
+    let id = write_commit(writer, tree, head, &subject)?;
+    refresh_index(writer, tree)?;
+    report(&format!("committed {}", short(&id)));
+    Ok(())
+}
+
+fn staged_paths(
+    resolved: &Resolved,
+    changelog: Option<&ChangelogPlan>,
+    loaded: &LoadedConfig,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if loaded.config.version.write_version {
+        paths.extend(
+            resolved
+                .targets
+                .iter()
+                .map(|target| target.relative.clone()),
+        );
+        if let Some(lock) = &resolved.cargo_lock {
+            paths.push(relative(loaded.root.as_path(), lock).to_path_buf());
+        }
+        for lock in &resolved.npm_locks {
+            paths.push(relative(loaded.root.as_path(), lock).to_path_buf());
+        }
+    }
+    if let Some(changelog) = changelog {
+        paths.push(changelog.relative.clone());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn build_tree(
+    writer: &gix::Repository,
+    root: &Path,
+    head_tree: &gix::ObjectId,
+    paths: &[PathBuf],
+) -> Result<gix::ObjectId, Error> {
+    let mut editor = writer
+        .edit_tree(*head_tree)
+        .map_err(|error| git_error(&error))?;
+    for path in paths {
+        let key = slash(path);
+        match fs::read(root.join(path)) {
+            Ok(bytes) => {
+                let blob = writer
+                    .write_blob(bytes)
+                    .map_err(|error| git_error(&error))?
+                    .detach();
+                editor
+                    .upsert(key.as_str(), gix::objs::tree::EntryKind::Blob, blob)
+                    .map_err(|error| git_error(&error))?;
+            }
+            Err(source) if source.kind() == ErrorKind::NotFound => {
+                editor
+                    .remove(key.as_str())
+                    .map_err(|error| git_error(&error))?;
+            }
+            Err(source) => {
+                return Err(Error::Environment(format!(
+                    "failed to read `{key}`: {source}"
+                )));
+            }
+        }
+    }
+    Ok(editor.write().map_err(|error| git_error(&error))?.detach())
+}
+
+fn write_commit(
+    writer: &gix::Repository,
+    tree: gix::ObjectId,
+    head: gix::ObjectId,
+    subject: &str,
+) -> Result<String, Error> {
+    let author = writer
+        .author()
+        .transpose()
+        .map_err(|error| git_error(&error))?
+        .ok_or_else(missing_identity)?;
+    let committer = writer
+        .committer()
+        .transpose()
+        .map_err(|error| git_error(&error))?
+        .ok_or_else(missing_identity)?;
+    let commit = gix::objs::Commit {
+        tree,
+        parents: vec![head].into(),
+        author: author.into(),
+        committer: committer.into(),
+        encoding: None,
+        message: format!("{subject}\n").into(),
+        extra_headers: Vec::new(),
+    };
+    let commit = match writer
+        .commit_signing_options_if_enabled()
+        .map_err(|error| git_error(&error))?
+    {
+        Some(options) => commit.sign(options).map_err(|error| {
+            Error::Environment(format!("failed to sign the release commit: {error}"))
+        })?,
+        None => commit,
+    };
+    let id = writer
+        .write_object(&commit)
+        .map_err(|error| git_error(&error))?
+        .detach();
+    let name = gix::refs::FullName::try_from("HEAD")
+        .map_err(|error| Error::Environment(format!("invalid reference name: {error}")))?;
+    let edit = gix::refs::transaction::RefEdit::update(
+        name,
+        id,
+        PreviousValue::MustExistAndMatch(gix::refs::Target::Object(head)),
+        gix::reference::log::message("commit", gix::bstr::BStr::new(subject), 1),
+    )
+    .with_deref(true);
+    writer
+        .edit_references_as([edit], Some(committer))
+        .map_err(|error| git_error(&error))?;
+    Ok(id.to_string())
+}
+
+fn missing_identity() -> Error {
+    Error::Environment("no git identity; set user.name and user.email".to_owned())
+}
+
+fn refresh_index(writer: &gix::Repository, tree: gix::ObjectId) -> Result<(), Error> {
+    let mut index = writer
+        .index_from_tree(&tree)
+        .map_err(|error| git_error(&error))?;
+    index.remove_tree();
+    index
+        .write(gix::index::write::Options::default())
+        .map_err(|error| git_error(&error))?;
+    Ok(())
+}
+
+fn check_staged(writer: &gix::Repository, owned: &[PathBuf]) -> Result<(), Error> {
+    let Some(index) = writer.try_index().map_err(|error| git_error(&error))? else {
+        return Ok(());
+    };
+    let head = writer
+        .index_from_tree(&writer.head_tree().map_err(|error| git_error(&error))?.id)
+        .map_err(|error| git_error(&error))?;
+    let before = entries_map(&head);
+    let after = entries_map(&index);
+    let owned: BTreeSet<String> = owned.iter().map(|path| slash(path)).collect();
+    let mut outside: BTreeSet<&String> = BTreeSet::new();
+    for (path, entry) in &after {
+        if before.get(path) != Some(entry) && !owned.contains(path) {
+            outside.insert(path);
+        }
+    }
+    for path in before.keys() {
+        if !after.contains_key(path) && !owned.contains(path) {
+            outside.insert(path);
+        }
+    }
+    if outside.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Repository(format!(
+        "staged changes outside the release paths: {}",
+        outside
+            .into_iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
+}
+
+fn entries_map(
+    file: &gix::index::File,
+) -> BTreeMap<String, (gix::ObjectId, gix::index::entry::Mode)> {
+    file.entries()
+        .iter()
+        .map(|entry| (entry.path(file).to_string(), (entry.id, entry.mode)))
+        .collect()
+}
+
+fn run_tag(context: &Context<'_>, report: Reporter<'_>) -> Result<(), Error> {
+    let writer = writer(context)?;
+    let name = context
+        .plan
+        .tag
+        .as_ref()
+        .ok_or_else(|| Error::Repository("no release tag to create".to_owned()))?;
+    let next = next_version(context.plan)?;
+    if context.plan.dry_run {
+        report(&format!("would tag {name}"));
+        return Ok(());
+    }
+    let target = writer
+        .head_id()
+        .map_err(|error| git_error(&error))?
+        .detach();
+    let tagger = writer
+        .committer()
+        .transpose()
+        .map_err(|error| git_error(&error))?
+        .ok_or_else(missing_identity)?;
+    let tag = gix::objs::Tag {
+        target,
+        target_kind: gix::objs::Kind::Commit,
+        name: name.as_str().into(),
+        tagger: Some(tagger.into()),
+        message: format!("{} {next}\n", context.plan.package).into(),
+        signature: None,
+    };
+    let tag = if tag_signing(writer) {
+        let options = writer.commit_signing_options().map_err(|error| {
+            Error::Environment(format!("failed to sign the release tag: {error}"))
+        })?;
+        tag.sign(options).map_err(|error| {
+            Error::Environment(format!("failed to sign the release tag: {error}"))
+        })?
+    } else {
+        tag
+    };
+    let id = writer
+        .write_object(&tag)
+        .map_err(|error| git_error(&error))?
+        .detach();
+    writer
+        .tag_reference(name.as_str(), id, PreviousValue::MustNotExist)
+        .map_err(|error| git_error(&error))?;
+    report(&format!("tagged {name}"));
+    Ok(())
+}
+
+fn tag_signing(writer: &gix::Repository) -> bool {
+    writer
+        .config_snapshot()
+        .boolean("tag.gpgSign")
+        .unwrap_or(false)
 }
 
 fn run_version(

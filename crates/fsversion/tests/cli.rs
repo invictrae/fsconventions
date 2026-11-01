@@ -293,3 +293,45 @@ fn an_apply_failure_emits_no_json() {
     assert_eq!(stdout(&output), "");
     assert!(stderr(&output).contains("api/Cargo.toml"));
 }
+
+#[test]
+fn json_lists_the_commit_and_tag_steps() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+                ),
+                ("src/lib.rs", "pub fn a() {}\n"),
+            ],
+        )
+        .unwrap();
+    fixture.tag("v1.0.0", 1).unwrap();
+    fixture
+        .commit_files(
+            "feat: grow\n",
+            2,
+            &[("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
+        )
+        .unwrap();
+    fixture
+        .config("[user]\n\tname = Release Bot\n\temail = bot@example.com\n")
+        .unwrap();
+
+    let output = run(
+        fixture.path(),
+        &["--commit", "--tag", "--dry-run", "--json"],
+    )
+    .unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(
+        json["steps"],
+        serde_json::json!(["version", "commit", "tag"])
+    );
+}

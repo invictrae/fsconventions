@@ -17,6 +17,10 @@ pub enum Step {
     Version,
     /// Insert the released section into the package changelog.
     Changelog,
+    /// Commit the release-owned files.
+    Commit,
+    /// Create the annotated release tag.
+    Tag,
 }
 
 impl Step {
@@ -26,17 +30,19 @@ impl Step {
         match self {
             Self::Version => "version",
             Self::Changelog => "changelog",
+            Self::Commit => "commit",
+            Self::Tag => "tag",
         }
     }
 }
 
 /// The steps and write policy of one invocation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Request {
     /// Whether every write is suppressed.
     pub dry_run: bool,
-    /// Whether the changelog step runs.
-    pub changelog: bool,
+    /// Optional steps requested by this invocation; the config can still gate them.
+    pub steps: Vec<Step>,
 }
 
 /// A dependent whose requirement the next version would break.
@@ -102,6 +108,9 @@ pub struct Plan {
     /// The UTC date the release writes, fixed for this run.
     #[serde(skip)]
     pub date: String,
+    /// The commit `HEAD` pointed at when the plan was made.
+    #[serde(skip)]
+    pub head: String,
 }
 
 impl Plan {
@@ -148,6 +157,10 @@ pub fn plan(
     package: &ResolvedPackage,
     request: Request,
 ) -> Result<Plan, Error> {
+    let Request {
+        dry_run,
+        steps: requested,
+    } = request;
     let config = &loaded.config;
     let template = TagTemplate::compile(&config.version.tag_template, &package.name)
         .map_err(conventions_error)?;
@@ -189,8 +202,14 @@ pub fn plan(
         if config.version.write_version {
             steps.push(Step::Version);
         }
-        if request.changelog {
+        if requested.contains(&Step::Changelog) {
             steps.push(Step::Changelog);
+        }
+        if requested.contains(&Step::Commit) && config.version.commit {
+            steps.push(Step::Commit);
+        }
+        if requested.contains(&Step::Tag) && config.version.tag {
+            steps.push(Step::Tag);
         }
     }
     let clean = repository
@@ -205,13 +224,14 @@ pub fn plan(
         bump,
         tag,
         commits: analysis.commits,
-        dry_run: request.dry_run,
+        dry_run,
         clean,
         steps,
         dependents: Vec::new(),
         analysis,
         current_tag,
         date,
+        head,
     })
 }
 

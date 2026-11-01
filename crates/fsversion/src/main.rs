@@ -14,6 +14,8 @@ Usage: fsversion [OPTIONS]
 Options:
       --package <NAME>     Release this package when several are declared
       --changelog          Insert the released section into the package changelog
+      --commit             Commit the release-owned files
+      --tag                Create the annotated release tag (requires --commit)
       --dry-run            Run every check and write nothing
       --json               Print one JSON object instead of the plan line
       --config <PATH>      Load this config instead of walking up from the cwd
@@ -39,11 +41,17 @@ enum Diagnostics {
 
 struct Options {
     package: Option<String>,
-    changelog: bool,
+    steps: Vec<fsversion::Step>,
     dry_run: bool,
     format: Format,
     config: Option<PathBuf>,
     diagnostics: Diagnostics,
+}
+
+impl Options {
+    fn wants(&self, step: fsversion::Step) -> bool {
+        self.steps.contains(&step)
+    }
 }
 
 enum Invocation {
@@ -88,6 +96,16 @@ fn run() -> Result<u8, CliError> {
         .map_err(|error| config_error(&error))?;
     let packages = loaded.packages().map_err(|error| config_error(&error))?;
     let package = select_package(&packages, options.package.as_deref())?;
+    if options.wants(fsversion::Step::Commit) && !loaded.config.version.commit {
+        return Err(invocation_error(
+            "the config sets `version.commit = false`, so --commit cannot be used",
+        ));
+    }
+    if options.wants(fsversion::Step::Tag) && !loaded.config.version.tag {
+        return Err(invocation_error(
+            "the config sets `version.tag = false`, so --tag cannot be used",
+        ));
+    }
     let repository = Repository::discover(&cwd).map_err(|error| repository_error(&error))?;
     let mut plan = plan(
         &repository,
@@ -95,7 +113,7 @@ fn run() -> Result<u8, CliError> {
         package,
         fsversion::Request {
             dry_run: options.dry_run,
-            changelog: options.changelog,
+            steps: options.steps.clone(),
         },
     )
     .map_err(|error| CliError {
@@ -229,7 +247,7 @@ fn select_package<'a>(
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
     let mut options = Options {
         package: None,
-        changelog: false,
+        steps: Vec::new(),
         dry_run: false,
         format: Format::Line,
         config: None,
@@ -257,7 +275,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
                     .ok_or_else(|| invocation_error("--color requires a value"))?;
                 check_color(&value)?;
             }
-            "--changelog" => options.changelog = true,
+            "--changelog" => options.steps.push(fsversion::Step::Changelog),
+            "--commit" => options.steps.push(fsversion::Step::Commit),
+            "--tag" => options.steps.push(fsversion::Step::Tag),
             "--dry-run" => options.dry_run = true,
             "--json" => options.format = Format::Json,
             "-q" | "--quiet" => options.diagnostics = Diagnostics::Quiet,
@@ -276,6 +296,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
                 }
             }
         }
+    }
+    if options.wants(fsversion::Step::Tag) && !options.wants(fsversion::Step::Commit) {
+        return Err(invocation_error("--tag requires --commit"));
     }
     Ok(Invocation::Run(options))
 }

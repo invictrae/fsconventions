@@ -10,7 +10,7 @@ repository.workspace = true
 [dependencies]
 fschangelog.workspace = true
 fsconventions.workspace = true
-gix.workspace = true
+gix = { workspace = true, features = ["command"] }
 regex.workspace = true
 semver.workspace = true
 serde.workspace = true

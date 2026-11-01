@@ -66,12 +66,16 @@ A commit belongs to a package when it changes a file below that package's declar
 ```sh
 fsversion --package api                  # write version files
 fsversion --package api --changelog      # also insert the changelog section
+fsversion --package api --commit         # also commit the release-owned files
+fsversion --package api --commit --tag   # also create the annotated tag
 fsversion --package api --dry-run --json # check only
 ```
 
 It prints `api 1.2.3 -> 1.3.0 (minor)`, `api -> 0.1.0 (minor)` on a first release, or `api: nothing to release`. `--json` prints one object with the plan, `steps`, and `dependents`; `--dry-run` writes nothing.
 
 fsversion writes the next version to the manifest and every `[[version.packages.files]]` target. A target is a TOML key, a JSON key, or a regex with one capture group. It trusts the manifest version; if there is no manifest, it trusts the first target. Every target must already hold the tag version or the next one. It also rewrites this package's entry in Cargo.lock and its npm lockfiles, without touching dependency versions. `write-version = false` skips these writes.
+
+`--commit` stages the files this run owns and creates `chore(release): api 1.2.3 -> 1.3.0`, using the repository's git identity and signing configuration; hooks never run. Paths outside the release-owned set must be clean, while owned paths with uncommitted changes are noted and committed. `--tag` creates an annotated tag named by the template with the message `api 1.3.0`, signs it when `tag.gpgSign` is set, and requires `--commit`. A moved `HEAD` or an existing target tag stops the run before it writes. A rerun after a failure skips the commit that already exists and finishes the remaining steps.
 
 The current version is the greatest reachable tag matching `[version].tag-template`. A `feat` bumps minor, `fix` patch, and a breaking change major (minor on `0.y.z`); everything else bumps nothing, and reverts cancel their targets.
 
