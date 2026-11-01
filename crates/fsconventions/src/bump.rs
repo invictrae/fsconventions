@@ -472,12 +472,6 @@ const fn core(major: u64, minor: u64, patch: u64) -> Version {
     }
 }
 
-/// Reports the arithmetic from `base` to the version `bump` produces.
-#[must_use]
-pub fn explain(base: &Version, bump: Bump, next: &Version) -> String {
-    format!("{} {} -> {next}", base, bump.as_str())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
