@@ -59,6 +59,33 @@ fschangelog --package api --version 1.2.0 -o crates/api/CHANGELOG.md
 
 A commit belongs to a package when it changes a file below that package's declared directory. Render each package into its own changelog file. Nothing is written at the repository root. Once several packages are declared you must pass `--package`, and an unknown name exits 2.
 
+## Planning a release
+
+`fsversion` prints the next version of one package from its reachable tags and the commits since the last one. It writes nothing.
+
+```sh
+fsversion --package api
+fsversion --package api --dry-run --json
+```
+
+The plan line reads `api 1.2.3 -> 1.3.0 (minor)`, or `api -> 0.1.0 (minor)` on a first release, or `api: nothing to release` when no commit changes the version. `--dry-run` adds the `dry-run: ` prefix. `--json` prints one object with the package, current and next versions, bump, tag, commit count, dry-run and clean flags, steps, and dependents.
+
+The greatest reachable tag naming `[version].tag-template` is the current version. Its `{version}` capture must be a semantic version, two reachable tags may not share a precedence, and a match without a parseable capture stops the run.
+
+```toml
+[version]
+tag-template = "{package}-v{version}"
+first-version = "0.1.0"
+breaking-pre-1 = "minor"   # or "major", which gives 1.0.0 for a 0.x break
+
+[version.type-bumps]
+security = "patch"         # minor, patch, or none; a breaking marker still wins
+```
+
+A package without a tag releases `first-version` exactly. A `feat` bumps the minor, a `fix` the patch, anything else nothing, and a breaking change the major, or the minor when the base is `0.y.z`. Reverts cancel the commits they name, and two reverts of the same commit restore it.
+
+Not a repository, a bare repository, a detached `HEAD`, an unfinished merge, rebase, cherry-pick, or revert, and an unparsable or duplicated tag exit 1.
+
 ## Linting commit messages
 
 Pass the message with `-m MESSAGE`, from a file with `--edit FILE`, or on stdin. If there is no message and stdin is a terminal, it exits 2.
