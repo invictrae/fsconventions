@@ -85,6 +85,9 @@ fn package(fixture: &common::Fixture, name: &str) -> ResolvedPackage {
         name: name.to_owned(),
         directory: fixture.path().join(&path),
         path,
+        manifest: fsconventions::Manifest::Auto,
+        changelog: None,
+        files: Vec::new(),
     }
 }
 
@@ -93,6 +96,9 @@ fn root_package(fixture: &common::Fixture) -> ResolvedPackage {
         name: "root".to_owned(),
         path: PathBuf::new(),
         directory: fixture.path().to_path_buf(),
+        manifest: fsconventions::Manifest::Auto,
+        changelog: None,
+        files: Vec::new(),
     }
 }
 

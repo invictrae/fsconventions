@@ -278,6 +278,12 @@ pub struct ResolvedPackage {
     pub path: PathBuf,
     /// Package directory, resolved against the repository root.
     pub directory: PathBuf,
+    /// Where the authoritative manifest lives.
+    pub manifest: Manifest,
+    /// Configured changelog path, repository-root-relative.
+    pub changelog: Option<PathBuf>,
+    /// Extra version targets in declaration order.
+    pub files: Vec<Target>,
 }
 
 impl LoadedConfig {
@@ -298,6 +304,9 @@ impl LoadedConfig {
                     .to_owned(),
                 path: PathBuf::new(),
                 directory: self.root.clone(),
+                manifest: Manifest::Auto,
+                changelog: None,
+                files: Vec::new(),
             }]);
         }
         self.config
@@ -322,6 +331,9 @@ impl LoadedConfig {
                     name: package.name.clone(),
                     path: package.path.clone(),
                     directory,
+                    manifest: package.manifest.clone(),
+                    changelog: package.changelog.clone(),
+                    files: package.files.clone(),
                 })
             })
             .collect()
@@ -435,6 +447,8 @@ impl Config {
     fn validate_packages(&self) -> Result<(), Error> {
         let mut names = HashSet::new();
         let mut paths: Vec<(usize, &Path)> = Vec::new();
+        let mut keys: HashMap<(PathBuf, String), (usize, usize)> = HashMap::new();
+        let mut patterns: HashMap<(PathBuf, String), (usize, usize)> = HashMap::new();
         for (index, package) in self.version.packages.iter().enumerate() {
             let mut characters = package.name.chars();
             let valid_name = characters
@@ -460,16 +474,21 @@ impl Config {
             let label = format!("version.packages[{index}].path");
             check_relative(&package.path, &label)?;
             if let Manifest::Path(manifest) = &package.manifest {
-                check_relative(manifest, &format!("version.packages[{index}].manifest"))?;
+                let manifest_label = format!("version.packages[{index}].manifest");
+                check_relative(manifest, &manifest_label)?;
+                let name = manifest.file_name().and_then(OsStr::to_str);
+                if !matches!(name, Some("Cargo.toml" | "package.json")) {
+                    return Err(config_error(format!(
+                        "{manifest_label}: `{}` must be `Cargo.toml` or `package.json`, or `none`",
+                        manifest.display()
+                    )));
+                }
             }
             if let Some(changelog) = &package.changelog {
                 check_relative(changelog, &format!("version.packages[{index}].changelog"))?;
             }
             for (file_index, file) in package.files.iter().enumerate() {
-                check_relative(
-                    &file.path,
-                    &format!("version.packages[{index}].files[{file_index}].path"),
-                )?;
+                validate_target(index, file_index, file, package, &mut keys, &mut patterns)?;
             }
             for (previous_index, previous) in &paths {
                 if *previous == package.path.as_path() {
@@ -691,6 +710,107 @@ where
                 .map_err(|error: toml::de::Error| config_error(format!("{name}: {error}")))
         },
     )
+}
+
+fn validate_target(
+    package_index: usize,
+    file_index: usize,
+    file: &Target,
+    package: &Package,
+    keys: &mut HashMap<(PathBuf, String), (usize, usize)>,
+    patterns: &mut HashMap<(PathBuf, String), (usize, usize)>,
+) -> Result<(), Error> {
+    let prefix = format!("version.packages[{package_index}].files[{file_index}]");
+    check_relative(&file.path, &format!("{prefix}.path"))?;
+    if !file.path.starts_with(&package.path) {
+        return Err(config_error(format!(
+            "{prefix}.path: `{}` must be inside the package path `{}`",
+            file.path.display(),
+            package.path.display()
+        )));
+    }
+    let format = format_name(file.format);
+    match file.format {
+        TargetFormat::Toml | TargetFormat::Json => {
+            if let Some(pattern) = &file.regex {
+                return Err(config_error(format!(
+                    "{prefix}.regex: `{pattern}` is not allowed when format is `{format}`"
+                )));
+            }
+            let Some(key) = &file.key else {
+                return Err(config_error(format!(
+                    "{prefix}.key: required when format is `{format}`"
+                )));
+            };
+            check_key(key, &format!("{prefix}.key"))?;
+            let pair = (file.path.clone(), key.clone());
+            if let Some((previous_package, previous_file)) =
+                keys.insert(pair, (package_index, file_index))
+            {
+                return Err(config_error(format!(
+                    "{prefix}.key: `{}` with key `{key}` duplicates version.packages[{previous_package}].files[{previous_file}]",
+                    file.path.display()
+                )));
+            }
+        }
+        TargetFormat::Regex => {
+            if let Some(key) = &file.key {
+                return Err(config_error(format!(
+                    "{prefix}.key: `{key}` is not allowed when format is `regex`"
+                )));
+            }
+            let Some(pattern) = &file.regex else {
+                return Err(config_error(format!(
+                    "{prefix}.regex: required when format is `regex`"
+                )));
+            };
+            let compiled = regex::Regex::new(pattern).map_err(|error| {
+                config_error(format!(
+                    "{prefix}.regex: `{pattern}` is not a valid regular expression: {error}"
+                ))
+            })?;
+            let groups = compiled.captures_len().saturating_sub(1);
+            if groups != 1 {
+                return Err(config_error(format!(
+                    "{prefix}.regex: `{pattern}` must have exactly one capture group, found {groups}"
+                )));
+            }
+            let pair = (file.path.clone(), pattern.clone());
+            if let Some((previous_package, previous_file)) =
+                patterns.insert(pair, (package_index, file_index))
+            {
+                return Err(config_error(format!(
+                    "{prefix}.regex: `{}` with `{pattern}` duplicates version.packages[{previous_package}].files[{previous_file}]",
+                    file.path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+const fn format_name(format: TargetFormat) -> &'static str {
+    match format {
+        TargetFormat::Toml => "toml",
+        TargetFormat::Json => "json",
+        TargetFormat::Regex => "regex",
+    }
+}
+
+fn check_key(key: &str, label: &str) -> Result<(), Error> {
+    let valid = !key.is_empty()
+        && key.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        });
+    if !valid {
+        return Err(config_error(format!(
+            "{label}: `{key}` must be dotted bare segments matching `[A-Za-z0-9_-]+`"
+        )));
+    }
+    Ok(())
 }
 
 fn check_relative(path: &Path, label: &str) -> Result<(), Error> {
@@ -1062,6 +1182,145 @@ regex = "VERSION: &str = \"([0-9.]+)\""
             config.version.packages[0].files[0].format,
             TargetFormat::Regex
         );
+    }
+
+    fn target_config(lines: &str) -> Result<Config, Error> {
+        parse(&format!(
+            "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.files]]\n{lines}"
+        ))
+    }
+
+    #[test]
+    fn targets_require_the_field_matching_their_format() {
+        let missing_key = target_config("path = \"api/version.toml\"\nformat = \"toml\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(missing_key.contains("version.packages[0].files[0].key"), "{missing_key}");
+
+        let stray_regex = target_config(
+            "path = \"api/version.json\"\nformat = \"json\"\nkey = \"version\"\nregex = \"(1)\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stray_regex.contains("version.packages[0].files[0].regex"), "{stray_regex}");
+
+        let missing_regex = target_config("path = \"api/version.go\"\nformat = \"regex\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(missing_regex.contains("version.packages[0].files[0].regex"), "{missing_regex}");
+
+        let stray_key = target_config(
+            "path = \"api/version.go\"\nformat = \"regex\"\nkey = \"version\"\nregex = \"([0-9.]+)\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(stray_key.contains("version.packages[0].files[0].key"), "{stray_key}");
+    }
+
+    #[test]
+    fn dotted_keys_must_be_bare_segments() {
+        for key in ["", "a..b", "a.b c", "packages[0].version"] {
+            let error = target_config(&format!(
+                "path = \"api/pyproject.toml\"\nformat = \"toml\"\nkey = \"{key}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("version.packages[0].files[0].key"), "{error}");
+        }
+        target_config(
+            "path = \"api/pyproject.toml\"\nformat = \"toml\"\nkey = \"project.version\"\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn regex_targets_need_exactly_one_capture_group() {
+        let none = target_config(
+            "path = \"api/version.go\"\nformat = \"regex\"\nregex = \"[0-9.]+\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(none.contains("exactly one capture group"), "{none}");
+
+        let two = target_config(
+            "path = \"api/version.go\"\nformat = \"regex\"\nregex = \"([0-9]+)\\\\.([0-9]+)\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(two.contains("exactly one capture group"), "{two}");
+
+        let invalid = target_config(
+            "path = \"api/version.go\"\nformat = \"regex\"\nregex = \"([0-9.\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(invalid.contains("not a valid regular expression"), "{invalid}");
+    }
+
+    #[test]
+    fn target_paths_must_be_inside_the_package() {
+        let error = target_config(
+            "path = \"other/version.toml\"\nformat = \"toml\"\nkey = \"version\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("must be inside the package path"), "{error}");
+    }
+
+    #[test]
+    fn duplicate_targets_are_rejected() {
+        let duplicate_key = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "api"
+
+[[version.packages.files]]
+path = "api/pyproject.toml"
+format = "toml"
+key = "project.version"
+
+[[version.packages.files]]
+path = "api/pyproject.toml"
+format = "toml"
+key = "project.version"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(duplicate_key.contains("duplicates version.packages[0].files[0]"), "{duplicate_key}");
+
+        let duplicate_regex = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "api"
+
+[[version.packages.files]]
+path = "api/version.go"
+format = "regex"
+regex = "([0-9.]+)"
+
+[[version.packages.files]]
+path = "api/version.go"
+format = "regex"
+regex = "([0-9.]+)"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(duplicate_regex.contains("duplicates version.packages[0].files[0]"), "{duplicate_regex}");
+    }
+
+    #[test]
+    fn manifest_paths_must_be_cargo_or_npm() {
+        let error = parse("[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/version.toml\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version.packages[0].manifest"), "{error}");
+
+        parse("[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n")
+            .unwrap();
     }
 
     #[test]

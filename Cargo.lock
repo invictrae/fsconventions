@@ -388,6 +388,7 @@ dependencies = [
 name = "fsconventions"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "semver",
  "serde",
  "tempfile",
@@ -402,11 +403,13 @@ dependencies = [
  "fschangelog",
  "fsconventions",
  "gix",
+ "regex",
  "semver",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
+ "toml_edit",
 ]
 
 [[package]]
@@ -1547,6 +1550,8 @@ version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

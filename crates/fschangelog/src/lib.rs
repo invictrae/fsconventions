@@ -6,4 +6,4 @@ mod render;
 
 pub use changelog::{Entry, Release, Rendered, Section, sections};
 pub use history::{Commit, Repository, Tag};
-pub use render::section;
+pub use render::{release_section, section};

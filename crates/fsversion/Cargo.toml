@@ -10,14 +10,14 @@ repository.workspace = true
 [dependencies]
 fschangelog.workspace = true
 fsconventions.workspace = true
+gix.workspace = true
+regex.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
-gix.workspace = true
 tempfile.workspace = true
+thiserror.workspace = true
+toml_edit.workspace = true
 
 [lints]
 workspace = true

@@ -87,6 +87,47 @@ pub fn section(
     })
 }
 
+/// Renders the section a release of `version` writes into the changelog.
+///
+/// The range is the unreleased range: from the greatest reachable tag to
+/// `HEAD`. The heading carries `version`, the template's tag name, and `date`.
+///
+/// # Errors
+///
+/// Returns an error when the repository cannot be read or a reachable tag
+/// matches the template without a version.
+pub fn release_section(
+    repository: &Repository,
+    package: &ResolvedPackage,
+    config: &Config,
+    version: &Version,
+    date: &str,
+) -> Result<Rendered, Error> {
+    let base = repository.origin_base();
+    let template = TagTemplate::compile(&config.version.tag_template, &package.name)
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    let tags = repository.tags()?;
+    let scope = (!package.path.as_os_str().is_empty()).then_some(package.path.as_path());
+    let tip = repository.head()?;
+    let reachable = repository.reachable_from(&tip)?;
+    let candidates = candidates(&template, &tags, &reachable)?;
+    let previous = candidates.last().map(|(tag, _)| *tag);
+    let mut release = Release {
+        version: Some(version.to_string()),
+        tag: Some(template.format(version)),
+        previous_tag: previous.map(|tag| tag.name.clone()),
+        date: Some(date.to_owned()),
+        sections: Vec::new(),
+    };
+    let hidden = previous.map(|tag| tag.commit.clone());
+    let commits = repository.commits_between(&tip, hidden.as_deref(), scope)?;
+    release.sections = sections(&commits, &config.changelog);
+    Ok(Rendered {
+        text: release.render(base.as_deref()),
+        linked: base.is_some(),
+    })
+}
+
 /// Returns the reachable tags matching the template, in precedence order.
 fn candidates<'a>(
     template: &TagTemplate,
