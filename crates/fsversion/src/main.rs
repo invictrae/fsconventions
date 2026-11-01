@@ -23,10 +23,16 @@ Options:
   -V                       Print the tool version
 ";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Line,
+    Json,
+}
+
 struct Options {
     package: Option<String>,
     dry_run: bool,
-    json: bool,
+    format: Format,
     config: Option<PathBuf>,
     quiet: bool,
     verbose: bool,
@@ -80,7 +86,7 @@ fn run() -> Result<u8, CliError> {
         message: error.to_string(),
     })?;
 
-    if options.json {
+    if options.format == Format::Json {
         let json = serde_json::to_string(&plan).map_err(|error| CliError {
             code: 3,
             message: format!("failed to serialize the plan: {error}"),
@@ -107,10 +113,12 @@ fn explain(plan: &Plan) {
             Disposition::Revert(RevertOutcome::Cancelled { target }) => {
                 format!("revert cancelled, target {target}")
             }
-            Disposition::Revert(RevertOutcome::Unmatched { target }) => target.as_ref().map_or_else(
-                || "unmatched revert".to_owned(),
-                |target| format!("unmatched revert of {target}"),
-            ),
+            Disposition::Revert(RevertOutcome::Unmatched { target }) => {
+                target.as_ref().map_or_else(
+                    || "unmatched revert".to_owned(),
+                    |target| format!("unmatched revert of {target}"),
+                )
+            }
             Disposition::Ignored(reason) => ignored(*reason),
         };
         eprintln!("{short}: {description}");
@@ -145,7 +153,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
     let mut options = Options {
         package: None,
         dry_run: false,
-        json: false,
+        format: Format::Line,
         config: None,
         quiet: false,
         verbose: false,
@@ -173,7 +181,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
                 check_color(&value)?;
             }
             "--dry-run" => options.dry_run = true,
-            "--json" => options.json = true,
+            "--json" => options.format = Format::Json,
             "-q" | "--quiet" => options.quiet = true,
             "-v" | "--verbose" => options.verbose = true,
             _ => {
@@ -234,4 +242,3 @@ fn invocation_error(message: impl Into<String>) -> CliError {
         message: message.into(),
     }
 }
-

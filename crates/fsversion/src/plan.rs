@@ -68,14 +68,16 @@ impl Plan {
         let Some(next) = &self.next else {
             return format!("{}: nothing to release", self.package);
         };
-        match &self.current {
-            Some(current) => format!(
-                "{} {current} -> {next} ({})",
-                self.package,
-                self.bump.as_str()
-            ),
-            None => format!("{} -> {next} ({})", self.package, self.bump.as_str()),
-        }
+        self.current.as_ref().map_or_else(
+            || format!("{} -> {next} ({})", self.package, self.bump.as_str()),
+            |current| {
+                format!(
+                    "{} {current} -> {next} ({})",
+                    self.package,
+                    self.bump.as_str()
+                )
+            },
+        )
     }
 
     /// Returns the plan line with the dry-run prefix when writes are suppressed.
@@ -106,9 +108,13 @@ pub fn plan(
     let config = &loaded.config;
     let template = TagTemplate::compile(&config.version.tag_template, &package.name)
         .map_err(conventions_error)?;
-    let head = repository.release_head().map_err(history_error)?;
-    let tags = repository.tags().map_err(history_error)?;
-    let reachable = repository.reachable_from(&head).map_err(history_error)?;
+    let head = repository
+        .release_head()
+        .map_err(|error| history_error(&error))?;
+    let tags = repository.tags().map_err(|error| history_error(&error))?;
+    let reachable = repository
+        .reachable_from(&head)
+        .map_err(|error| history_error(&error))?;
     let names: Vec<&str> = tags
         .iter()
         .filter(|tag| reachable.contains(&tag.commit))
@@ -123,7 +129,7 @@ pub fn plan(
     let scope = (!package.path.as_os_str().is_empty()).then_some(package.path.as_path());
     let commits = repository
         .commits_between(&head, hidden.as_deref(), scope)
-        .map_err(history_error)?;
+        .map_err(|error| history_error(&error))?;
     let analysis = analyze(&commits, config);
 
     let current = greatest.map(|greatest| greatest.version.clone());
@@ -143,7 +149,9 @@ pub fn plan(
     } else {
         Vec::new()
     };
-    let clean = repository.is_clean().map_err(history_error)?;
+    let clean = repository
+        .is_clean()
+        .map_err(|error| history_error(&error))?;
 
     Ok(Plan {
         package: package.name.clone(),
@@ -175,13 +183,12 @@ fn analyze(commits: &[Commit], config: &Config) -> Analysis {
 fn conventions_error(error: fsconventions::Error) -> Error {
     match error {
         fsconventions::Error::Config { message } => Error::Config(message),
-        fsconventions::Error::Io { .. } => Error::Environment(error.to_string()),
         fsconventions::Error::InvalidTag { message } => Error::Repository(message),
-        _ => Error::Environment(error.to_string()),
+        other => Error::Environment(other.to_string()),
     }
 }
 
-fn history_error(error: fschangelog::history::Error) -> Error {
+fn history_error(error: &fschangelog::history::Error) -> Error {
     match error {
         fschangelog::history::Error::Git(_) | fschangelog::history::Error::Io { .. } => {
             Error::Environment(error.to_string())
