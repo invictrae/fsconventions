@@ -1,1 +1,237 @@
-const fn main() {}
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use fschangelog::Repository;
+use fsconventions::{Disposition, IgnoreReason, RevertOutcome};
+use fsversion::{Plan, plan};
+
+const HELP: &str = "\
+Plan the next version of one package.
+
+Usage: fsversion [OPTIONS]
+
+Options:
+      --package <NAME>     Release this package when several are declared
+      --dry-run            Run every check and write nothing
+      --json               Print one JSON object instead of the plan line
+      --config <PATH>      Load this config instead of walking up from the cwd
+  -q, --quiet              Suppress non-error diagnostics
+  -v, --verbose            Print every commit's disposition
+      --color <WHEN>       auto, always, or never
+  -h, --help               Print help
+  -V                       Print the tool version
+";
+
+struct Options {
+    package: Option<String>,
+    dry_run: bool,
+    json: bool,
+    config: Option<PathBuf>,
+    quiet: bool,
+    verbose: bool,
+}
+
+enum Invocation {
+    Run(Options),
+    Help,
+    Version,
+}
+
+struct CliError {
+    code: u8,
+    message: String,
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("{}", error.message);
+            ExitCode::from(error.code)
+        }
+    }
+}
+
+fn run() -> Result<u8, CliError> {
+    let options = match parse_args(env::args().skip(1))? {
+        Invocation::Run(options) => options,
+        Invocation::Help => {
+            print!("{HELP}");
+            return Ok(0);
+        }
+        Invocation::Version => {
+            println!("fsversion {}", env!("CARGO_PKG_VERSION"));
+            return Ok(0);
+        }
+    };
+
+    let cwd = env::current_dir().map_err(|source| CliError {
+        code: 3,
+        message: format!("failed to read the working directory: {source}"),
+    })?;
+    let loaded = fsconventions::load(&cwd, options.config.as_deref())
+        .map_err(|error| config_error(&error))?;
+    let packages = loaded.packages().map_err(|error| config_error(&error))?;
+    let package = select_package(&packages, options.package.as_deref())?;
+    let repository = Repository::discover(&cwd).map_err(|error| repository_error(&error))?;
+    let plan = plan(&repository, &loaded, package, options.dry_run).map_err(|error| CliError {
+        code: error.code(),
+        message: error.to_string(),
+    })?;
+
+    if options.json {
+        let json = serde_json::to_string(&plan).map_err(|error| CliError {
+            code: 3,
+            message: format!("failed to serialize the plan: {error}"),
+        })?;
+        println!("{json}");
+    } else {
+        println!("{}", plan.rendered_line());
+    }
+    if options.verbose && !options.quiet {
+        explain(&plan);
+    }
+    Ok(0)
+}
+
+fn explain(plan: &Plan) {
+    for committed in &plan.analysis.dispositions {
+        let short = committed.sha.get(..7).unwrap_or(committed.sha.as_str());
+        let description = match &committed.disposition {
+            Disposition::Bump { level, source } => format!("{level:?} ({source})"),
+            Disposition::Reverted { level, .. } => format!("reverted {level:?}"),
+            Disposition::Revert(RevertOutcome::Toggled { target }) => {
+                format!("revert toggles {target}")
+            }
+            Disposition::Revert(RevertOutcome::Cancelled { target }) => {
+                format!("revert cancelled, target {target}")
+            }
+            Disposition::Revert(RevertOutcome::Unmatched { target }) => target.as_ref().map_or_else(
+                || "unmatched revert".to_owned(),
+                |target| format!("unmatched revert of {target}"),
+            ),
+            Disposition::Ignored(reason) => ignored(*reason),
+        };
+        eprintln!("{short}: {description}");
+    }
+}
+
+fn ignored(reason: IgnoreReason) -> String {
+    format!("ignored: {}", reason.as_str())
+}
+
+fn select_package<'a>(
+    packages: &'a [fsconventions::ResolvedPackage],
+    requested: Option<&str>,
+) -> Result<&'a fsconventions::ResolvedPackage, CliError> {
+    if let Some(name) = requested {
+        return packages
+            .iter()
+            .find(|package| package.name == name)
+            .ok_or_else(|| {
+                invocation_error(format!(
+                    "unknown package `{name}`, no declared package has that name"
+                ))
+            });
+    }
+    packages
+        .first()
+        .filter(|_| packages.len() == 1)
+        .ok_or_else(|| invocation_error("several packages declared; pass --package"))
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
+    let mut options = Options {
+        package: None,
+        dry_run: false,
+        json: false,
+        config: None,
+        quiet: false,
+        verbose: false,
+    };
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Invocation::Help),
+            "-V" => return Ok(Invocation::Version),
+            "--package" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--package requires a value"))?;
+                options.package = Some(value);
+            }
+            "--config" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--config requires a value"))?;
+                options.config = Some(PathBuf::from(value));
+            }
+            "--color" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--color requires a value"))?;
+                check_color(&value)?;
+            }
+            "--dry-run" => options.dry_run = true,
+            "--json" => options.json = true,
+            "-q" | "--quiet" => options.quiet = true,
+            "-v" | "--verbose" => options.verbose = true,
+            _ => {
+                if let Some(value) = arg.strip_prefix("--package=") {
+                    options.package = Some(value.to_owned());
+                } else if let Some(value) = arg.strip_prefix("--config=") {
+                    options.config = Some(PathBuf::from(value));
+                } else if let Some(value) = arg.strip_prefix("--color=") {
+                    check_color(value)?;
+                } else if arg.starts_with('-') {
+                    return Err(invocation_error(format!("unknown option `{arg}`")));
+                } else {
+                    return Err(invocation_error(format!("unexpected argument `{arg}`")));
+                }
+            }
+        }
+    }
+    Ok(Invocation::Run(options))
+}
+
+fn check_color(value: &str) -> Result<(), CliError> {
+    if matches!(value, "auto" | "always" | "never") {
+        Ok(())
+    } else {
+        Err(invocation_error(format!(
+            "--color must be auto, always, or never, got `{value}`"
+        )))
+    }
+}
+
+fn config_error(error: &fsconventions::Error) -> CliError {
+    match error {
+        fsconventions::Error::Config { message } => CliError {
+            code: 2,
+            message: message.clone(),
+        },
+        _ => CliError {
+            code: 3,
+            message: error.to_string(),
+        },
+    }
+}
+
+fn repository_error(error: &fschangelog::history::Error) -> CliError {
+    let code = match error {
+        fschangelog::history::Error::Git(_) | fschangelog::history::Error::Io { .. } => 3,
+        _ => 1,
+    };
+    CliError {
+        code,
+        message: error.to_string(),
+    }
+}
+
+fn invocation_error(message: impl Into<String>) -> CliError {
+    CliError {
+        code: 2,
+        message: message.into(),
+    }
+}
+

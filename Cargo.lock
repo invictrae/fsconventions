@@ -378,6 +378,16 @@ dependencies = [
 [[package]]
 name = "fsversion"
 version = "0.1.0"
+dependencies = [
+ "fschangelog",
+ "fsconventions",
+ "gix",
+ "semver",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
 
 [[package]]
 name = "getrandom"

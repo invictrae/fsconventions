@@ -14,10 +14,12 @@ license = "Apache-2.0"
 repository = "https://github.com/invictrae/fscommit"
 
 [workspace.dependencies]
+fschangelog = { path = "crates/fschangelog", version = "0.1.0" }
 fsconventions = { path = "crates/fsconventions", version = "0.1.0" }
 gix = { version = "0.90.0", default-features = false, features = ["revision", "sha1"] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 thiserror = "2.0.21"
 toml = "0.8.23"
 tempfile = "3.27.0"
