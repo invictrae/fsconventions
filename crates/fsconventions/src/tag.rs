@@ -183,9 +183,9 @@ fn split_template(template: &str) -> Result<(String, String), Error> {
             "must contain `{PACKAGE_PLACEHOLDER}` at most once"
         )));
     }
-    let (prefix, suffix) = template
-        .split_once(VERSION_PLACEHOLDER)
-        .ok_or_else(|| template_error(format!("must contain `{VERSION_PLACEHOLDER}` exactly once")))?;
+    let (prefix, suffix) = template.split_once(VERSION_PLACEHOLDER).ok_or_else(|| {
+        template_error(format!("must contain `{VERSION_PLACEHOLDER}` exactly once"))
+    })?;
     Ok((prefix.to_owned(), suffix.to_owned()))
 }
 
@@ -208,7 +208,9 @@ fn check_ref_name(name: &str) -> Result<(), String> {
     }
     for character in name.chars() {
         if character.is_control() || character == ' ' {
-            return Err(format!("`{name}` must not contain whitespace or control characters"));
+            return Err(format!(
+                "`{name}` must not contain whitespace or control characters"
+            ));
         }
         if matches!(character, '~' | '^' | ':' | '?' | '*' | '[' | '\\') {
             return Err(format!("`{name}` must not contain `{character}`"));
@@ -216,19 +218,25 @@ fn check_ref_name(name: &str) -> Result<(), String> {
     }
     for component in name.split('/') {
         if component.starts_with('.') || component.ends_with('.') {
-            return Err(format!("`{name}` must not have a component starting or ending with `.`"));
+            return Err(format!(
+                "`{name}` must not have a component starting or ending with `.`"
+            ));
         }
-        if component.ends_with(".lock") {
-            return Err(format!("`{name}` must not have a component ending in `.lock`"));
+        if std::path::Path::new(component)
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lock"))
+        {
+            return Err(format!(
+                "`{name}` must not have a component ending in `.lock`"
+            ));
         }
     }
     Ok(())
 }
 
-fn template_error(message: String) -> Error {
-    Error::Config {
-        message: format!("version.tag-template: {message}"),
-    }
+fn template_error(mut message: String) -> Error {
+    message.insert_str(0, "version.tag-template: ");
+    Error::Config { message }
 }
 
 #[cfg(test)]

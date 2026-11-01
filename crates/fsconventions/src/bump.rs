@@ -46,9 +46,7 @@ impl Bump {
                 BreakingPre1::Major => core(1, 0, 0),
                 BreakingPre1::Minor => core(0, 1, 0),
             },
-            Self::Minor if base.major >= 1 => {
-                core(base.major, base.minor.saturating_add(1), 0)
-            }
+            Self::Minor if base.major >= 1 => core(base.major, base.minor.saturating_add(1), 0),
             Self::Minor if base.minor >= 1 => core(0, base.minor.saturating_add(1), 0),
             Self::Minor => core(0, 1, 0),
             Self::Patch => core(base.major, base.minor, base.patch.saturating_add(1)),
@@ -190,10 +188,10 @@ pub fn analyze<'a>(
 
     let mut reverts: HashMap<&str, Option<&str>> = HashMap::new();
     for input in &inputs {
-        if let Record::Revert { raw, .. } = &records[input.sha] {
-            let resolved = raw.as_deref().and_then(|prefix| {
-                resolve(prefix, &inputs, input.sha, input.time)
-            });
+        if let Some(Record::Revert { raw, .. }) = records.get(input.sha) {
+            let resolved = raw
+                .as_deref()
+                .and_then(|prefix| resolve(prefix, &inputs, input.sha, input.time));
             reverts.insert(input.sha, resolved);
         }
     }
@@ -218,7 +216,10 @@ pub fn analyze<'a>(
     let mut count = 0_usize;
     let mut dispositions = Vec::with_capacity(inputs.len());
     for input in &inputs {
-        let disposition = match &records[input.sha] {
+        let Some(record) = records.get(input.sha) else {
+            continue;
+        };
+        let disposition = match record {
             Record::Ignored(reason) => Disposition::Ignored(*reason),
             Record::Normal { level, source } => {
                 if toggles.get(input.sha).copied().unwrap_or(false) {
@@ -388,7 +389,7 @@ fn chain_ends<'a>(
     records: &HashMap<&'a str, Record>,
 ) -> HashMap<&'a str, Option<&'a str>> {
     let mut ends = HashMap::with_capacity(reverts.len());
-    for (&revert, _) in reverts {
+    for &revert in reverts.keys() {
         let mut current = reverts.get(revert).copied().flatten();
         let mut seen = HashSet::new();
         let end = loop {
@@ -423,7 +424,7 @@ fn active_reverts<'a>(
         }
     }
     let mut active = HashMap::with_capacity(reverts.len());
-    for (&revert, _) in reverts {
+    for &revert in reverts.keys() {
         let mut visiting = HashSet::new();
         let value = is_active(revert, &targeting, chain_ends, &mut active, &mut visiting);
         active.insert(revert, value);
@@ -456,12 +457,12 @@ fn is_active<'a>(
         }
     }
     visiting.remove(revert);
-    let value = count % 2 == 0;
+    let value = count.is_multiple_of(2);
     active.insert(revert, value);
     value
 }
 
-fn core(major: u64, minor: u64, patch: u64) -> Version {
+const fn core(major: u64, minor: u64, patch: u64) -> Version {
     Version {
         major,
         minor,
@@ -513,7 +514,10 @@ mod tests {
             ("1.2.3+build.5", Bump::Patch, &minor, "1.2.4"),
         ];
         for (base, bump, config, expected) in cases {
-            let next = bump.apply(&Version::parse(base).unwrap(), config.version.breaking_pre_1);
+            let next = bump.apply(
+                &Version::parse(base).unwrap(),
+                config.version.breaking_pre_1,
+            );
             assert_eq!(next.to_string(), expected, "{base} {bump:?}");
             assert!(next.pre.is_empty() && next.build.is_empty());
         }
@@ -628,6 +632,40 @@ mod tests {
         assert!(matches!(
             analysis.dispositions[1].disposition,
             Disposition::Revert(RevertOutcome::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn two_reverts_of_one_target_cancel() {
+        let config = config("");
+        let analysis = analyze(
+            [
+                CommitInput {
+                    sha: "aaaaaaa1111",
+                    message: "feat: add a thing\n",
+                    time: 1,
+                    parents: 1,
+                },
+                CommitInput {
+                    sha: "bbbbbbb2222",
+                    message: "revert: feat: add a thing\n\nThis reverts commit aaaaaaa1111.\n",
+                    time: 2,
+                    parents: 1,
+                },
+                CommitInput {
+                    sha: "ccccccc3333",
+                    message: "revert: feat: add a thing\n\nThis reverts commit aaaaaaa1111.\n",
+                    time: 3,
+                    parents: 1,
+                },
+            ],
+            &config,
+        );
+        assert_eq!(analysis.bump, Bump::Minor);
+        assert_eq!(analysis.commits, 1);
+        assert!(matches!(
+            analysis.dispositions[0].disposition,
+            Disposition::Bump { .. }
         ));
     }
 

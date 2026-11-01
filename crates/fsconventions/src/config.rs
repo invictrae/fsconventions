@@ -414,11 +414,8 @@ impl Config {
                 return Err(config_error(format!("commit.{key}: must be at least 1")));
             }
         }
-        crate::tag::validate(
-            &self.version.tag_template,
-            self.version.packages.len() > 1,
-        )?;
-        for (kind, _) in &self.version.type_bumps {
+        crate::tag::validate(&self.version.tag_template, self.version.packages.len() > 1)?;
+        for kind in self.version.type_bumps.keys() {
             if kind == "revert" {
                 return Err(config_error(
                     "version.type-bumps.revert: reverts toggle their target and are never configurable"
@@ -440,13 +437,14 @@ impl Config {
         let mut paths: Vec<(usize, &Path)> = Vec::new();
         for (index, package) in self.version.packages.iter().enumerate() {
             let mut characters = package.name.chars();
-            let valid_name = characters.next().is_some_and(|first| {
-                first.is_ascii_lowercase() || first.is_ascii_digit()
-            }) && characters.all(|character| {
-                character.is_ascii_lowercase()
-                    || character.is_ascii_digit()
-                    || matches!(character, '.' | '_' | '-')
-            });
+            let valid_name = characters
+                .next()
+                .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+                && characters.all(|character| {
+                    character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || matches!(character, '.' | '_' | '-')
+                });
             if !valid_name {
                 return Err(config_error(format!(
                     "version.packages[{index}].name: `{}` must match `^[a-z0-9][a-z0-9._-]*$`",
@@ -953,6 +951,65 @@ path = "crates/web"
         .to_string();
         assert!(nested.contains("version.packages[1].path"), "{nested}");
         assert!(nested.contains("crates/web"), "{nested}");
+    }
+
+    #[test]
+    fn tag_templates_are_validated() {
+        let missing_package = parse(
+            r#"
+[version]
+tag-template = "v{version}"
+
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages]]
+name = "web"
+path = "web"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_package.contains("version.tag-template"),
+            "{missing_package}"
+        );
+        assert!(missing_package.contains("{package}"), "{missing_package}");
+
+        let twice = parse("[version]\ntag-template = \"v{version}{version}\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(twice.contains("version.tag-template"), "{twice}");
+
+        let unknown = parse("[version]\ntag-template = \"v{version}-{tag}\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("{tag}"), "{unknown}");
+    }
+
+    #[test]
+    fn type_bumps_must_name_an_accepted_type() {
+        let unknown = parse("[version.type-bumps]\nsecurity = \"patch\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(unknown.contains("version.type-bumps.security"), "{unknown}");
+
+        let revert = parse("[version.type-bumps]\nrevert = \"patch\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(revert.contains("version.type-bumps.revert"), "{revert}");
+    }
+
+    #[test]
+    fn first_version_is_stable_and_drops_build_metadata() {
+        let prerelease = parse("[version]\nfirst-version = \"1.0.0-rc.1\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(prerelease.contains("version.first-version"), "{prerelease}");
+
+        let config = parse("[version]\nfirst-version = \"1.0.0+build.5\"\n").unwrap();
+        assert_eq!(config.version.first_version.to_string(), "1.0.0");
     }
 
     #[test]
