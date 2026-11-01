@@ -55,6 +55,21 @@ pub struct Dependent {
     pub requirement_file: Option<String>,
 }
 
+impl Dependent {
+    /// Returns the one-line warning naming the dependent, file, field, and requirement.
+    #[must_use]
+    pub fn line(&self, next: &Version) -> String {
+        let via = self
+            .requirement_file
+            .as_ref()
+            .map_or_else(String::new, |file| format!(" (via {file})"));
+        format!(
+            "warning: {} {}: {} {} excludes {next}{via}",
+            self.package, self.manifest, self.field, self.requirement
+        )
+    }
+}
+
 /// A reviewable release plan.
 #[derive(Debug, Clone, Serialize)]
 pub struct Plan {

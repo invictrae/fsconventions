@@ -72,7 +72,7 @@ and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ecosystem {
+pub(crate) enum Ecosystem {
     Cargo,
     Npm,
 }
@@ -214,13 +214,16 @@ fn validate(
     })
 }
 
-fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved, Error> {
-    let root = loaded.root.as_path();
-    let manifest = match &package.manifest {
+pub(crate) fn manifest_of(
+    root: &Path,
+    package: &ResolvedPackage,
+) -> Result<Option<(PathBuf, Ecosystem)>, Error> {
+    Ok(match &package.manifest {
         Manifest::Disabled => None,
         Manifest::Path(path) => {
             let absolute = root.join(path);
-            Some((absolute.clone(), ecosystem_for(&absolute)?))
+            let ecosystem = ecosystem_for(&absolute)?;
+            Some((absolute, ecosystem))
         }
         Manifest::Auto => {
             let cargo = package.directory.join("Cargo.toml");
@@ -231,7 +234,12 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
                 npm.is_file().then_some((npm, Ecosystem::Npm))
             }
         }
-    };
+    })
+}
+
+fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved, Error> {
+    let root = loaded.root.as_path();
+    let manifest = manifest_of(root, package)?;
 
     let mut targets = Vec::new();
     if let Some((path, ecosystem)) = &manifest {
@@ -339,7 +347,7 @@ fn read_target(target: &TargetFile) -> Result<Version, Error> {
                     target.relative.display()
                 ))
             })?;
-            if target.ecosystem == Some(Ecosystem::Cargo) && inherits_version(item) {
+            if target.ecosystem == Some(Ecosystem::Cargo) && inherits_workspace(item) {
                 return Err(Error::Repository(format!(
                     "`{}` inherits `package.version` from the workspace; declare an explicit version",
                     target.relative.display()
@@ -973,7 +981,7 @@ fn lookup_toml_mut<'a>(table: &'a mut Table, key: &str) -> Option<&'a mut Item> 
     Some(item)
 }
 
-fn inherits_version(item: &Item) -> bool {
+pub(crate) fn inherits_workspace(item: &Item) -> bool {
     item.as_table_like()
         .and_then(|table| table.get("workspace"))
         .and_then(Item::as_bool)
@@ -1056,6 +1064,6 @@ fn parse_version(value: &str, target: &TargetFile) -> Result<Version, Error> {
     })
 }
 
-fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
+pub(crate) fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(root).unwrap_or(path)
 }

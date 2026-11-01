@@ -1,9 +1,11 @@
 //! Plans and applies the release of one package.
 
 pub mod apply;
+pub mod dependents;
 pub mod plan;
 
 pub use apply::{Failure, apply};
+pub use dependents::{Report, dependents};
 pub use plan::{Dependent, Plan, Request, Step, plan};
 
 /// Errors produced while planning or applying a release.

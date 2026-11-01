@@ -89,7 +89,7 @@ fn run() -> Result<u8, CliError> {
     let packages = loaded.packages().map_err(|error| config_error(&error))?;
     let package = select_package(&packages, options.package.as_deref())?;
     let repository = Repository::discover(&cwd).map_err(|error| repository_error(&error))?;
-    let plan = plan(
+    let mut plan = plan(
         &repository,
         &loaded,
         package,
@@ -102,6 +102,8 @@ fn run() -> Result<u8, CliError> {
         code: error.code(),
         message: error.to_string(),
     })?;
+    let report = fsversion::dependents(&loaded, package, &plan);
+    plan.dependents = report.dependents;
 
     if options.format == Format::Line {
         println!("{}", plan.rendered_line());
@@ -110,6 +112,18 @@ fn run() -> Result<u8, CliError> {
         explain(&plan);
     } else if options.diagnostics == Diagnostics::Normal {
         report_unmatched(&plan);
+    }
+    if options.diagnostics != Diagnostics::Quiet
+        && let Some(next) = plan.next.as_ref()
+    {
+        for dependent in &plan.dependents {
+            eprintln!("{}", dependent.line(next));
+        }
+    }
+    if options.diagnostics == Diagnostics::Verbose {
+        for note in &report.notes {
+            eprintln!("{note}");
+        }
     }
     if plan.next.is_none() {
         if options.format == Format::Json {
