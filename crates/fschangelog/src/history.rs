@@ -189,8 +189,13 @@ impl Repository {
 /// Returns whether `path` differs between `commit` and its first parent.
 fn touches(commit: &gix::Commit<'_>, path: &Path) -> Result<bool, Error> {
     let now = subtree(commit, path)?;
-    let before = match commit.parent_ids().next() {
-        Some(parent) => subtree(&parent.object()?.try_into_commit()?, path)?,
+    // shortcut: a shallow boundary has no parent object and counts as a root commit
+    let parent = commit
+        .parent_ids()
+        .next()
+        .and_then(|parent| parent.object().ok());
+    let before = match parent {
+        Some(object) => subtree(&object.try_into_commit()?, path)?,
         None => None,
     };
     Ok(now != before)

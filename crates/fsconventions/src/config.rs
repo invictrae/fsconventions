@@ -419,6 +419,18 @@ impl Config {
             }
             let label = format!("version.packages[{index}].path");
             check_relative(&package.path, &label)?;
+            if let Manifest::Path(manifest) = &package.manifest {
+                check_relative(manifest, &format!("version.packages[{index}].manifest"))?;
+            }
+            if let Some(changelog) = &package.changelog {
+                check_relative(changelog, &format!("version.packages[{index}].changelog"))?;
+            }
+            for (file_index, file) in package.files.iter().enumerate() {
+                check_relative(
+                    &file.path,
+                    &format!("version.packages[{index}].files[{file_index}].path"),
+                )?;
+            }
             for (previous_index, previous) in &paths {
                 if *previous == package.path.as_path() {
                     return Err(config_error(format!(
@@ -636,7 +648,7 @@ where
 
 fn check_relative(path: &Path, label: &str) -> Result<(), Error> {
     for component in path.components() {
-        if !matches!(component, Component::Normal(_) | Component::CurDir) {
+        if !matches!(component, Component::Normal(_)) {
             return Err(config_error(format!(
                 "{label}: `{}` must be a relative path inside the repository",
                 path.display()
@@ -788,6 +800,53 @@ types = ["feat"]
             assert!(error.contains("version.packages[0].path"), "{error}");
             assert!(error.contains(path), "{error}");
         }
+    }
+
+    #[test]
+    fn package_file_paths_must_stay_inside_the_repository() {
+        for (key, value) in [
+            ("manifest", "../Cargo.toml"),
+            ("changelog", "/CHANGELOG.md"),
+        ] {
+            let error = parse(&format!(
+                "[[version.packages]]\nname = \"api\"\npath = \"api\"\n{key} = \"{value}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!("version.packages[0].{key}")),
+                "{error}"
+            );
+            assert!(error.contains(value), "{error}");
+        }
+
+        let error = parse(
+            r#"
+[[version.packages]]
+name = "api"
+path = "api"
+
+[[version.packages.files]]
+path = "../version.rs"
+format = "regex"
+regex = "VERSION = \"([0-9.]+)\""
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("version.packages[0].files[0].path"),
+            "{error}"
+        );
+        assert!(error.contains("../version.rs"), "{error}");
+    }
+
+    #[test]
+    fn a_dot_package_path_names_the_path() {
+        let error = parse("[[version.packages]]\nname = \"api\"\npath = \".\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version.packages[0].path"), "{error}");
     }
 
     #[test]
