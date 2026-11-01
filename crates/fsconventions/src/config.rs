@@ -801,9 +801,9 @@ fn check_key(key: &str, label: &str) -> Result<(), Error> {
     let valid = !key.is_empty()
         && key.split('.').all(|segment| {
             !segment.is_empty()
-                && segment
-                    .chars()
-                    .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+                && segment.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+                })
         });
     if !valid {
         return Err(config_error(format!(
@@ -1195,26 +1195,38 @@ regex = "VERSION: &str = \"([0-9.]+)\""
         let missing_key = target_config("path = \"api/version.toml\"\nformat = \"toml\"\n")
             .unwrap_err()
             .to_string();
-        assert!(missing_key.contains("version.packages[0].files[0].key"), "{missing_key}");
+        assert!(
+            missing_key.contains("version.packages[0].files[0].key"),
+            "{missing_key}"
+        );
 
         let stray_regex = target_config(
             "path = \"api/version.json\"\nformat = \"json\"\nkey = \"version\"\nregex = \"(1)\"\n",
         )
         .unwrap_err()
         .to_string();
-        assert!(stray_regex.contains("version.packages[0].files[0].regex"), "{stray_regex}");
+        assert!(
+            stray_regex.contains("version.packages[0].files[0].regex"),
+            "{stray_regex}"
+        );
 
         let missing_regex = target_config("path = \"api/version.go\"\nformat = \"regex\"\n")
             .unwrap_err()
             .to_string();
-        assert!(missing_regex.contains("version.packages[0].files[0].regex"), "{missing_regex}");
+        assert!(
+            missing_regex.contains("version.packages[0].files[0].regex"),
+            "{missing_regex}"
+        );
 
         let stray_key = target_config(
             "path = \"api/version.go\"\nformat = \"regex\"\nkey = \"version\"\nregex = \"([0-9.]+)\"\n",
         )
         .unwrap_err()
         .to_string();
-        assert!(stray_key.contains("version.packages[0].files[0].key"), "{stray_key}");
+        assert!(
+            stray_key.contains("version.packages[0].files[0].key"),
+            "{stray_key}"
+        );
     }
 
     #[test]
@@ -1225,7 +1237,10 @@ regex = "VERSION: &str = \"([0-9.]+)\""
             ))
             .unwrap_err()
             .to_string();
-            assert!(error.contains("version.packages[0].files[0].key"), "{error}");
+            assert!(
+                error.contains("version.packages[0].files[0].key"),
+                "{error}"
+            );
         }
         target_config(
             "path = \"api/pyproject.toml\"\nformat = \"toml\"\nkey = \"project.version\"\n",
@@ -1235,11 +1250,10 @@ regex = "VERSION: &str = \"([0-9.]+)\""
 
     #[test]
     fn regex_targets_need_exactly_one_capture_group() {
-        let none = target_config(
-            "path = \"api/version.go\"\nformat = \"regex\"\nregex = \"[0-9.]+\"\n",
-        )
-        .unwrap_err()
-        .to_string();
+        let none =
+            target_config("path = \"api/version.go\"\nformat = \"regex\"\nregex = \"[0-9.]+\"\n")
+                .unwrap_err()
+                .to_string();
         assert!(none.contains("exactly one capture group"), "{none}");
 
         let two = target_config(
@@ -1249,21 +1263,22 @@ regex = "VERSION: &str = \"([0-9.]+)\""
         .to_string();
         assert!(two.contains("exactly one capture group"), "{two}");
 
-        let invalid = target_config(
-            "path = \"api/version.go\"\nformat = \"regex\"\nregex = \"([0-9.\"\n",
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(invalid.contains("not a valid regular expression"), "{invalid}");
+        let invalid =
+            target_config("path = \"api/version.go\"\nformat = \"regex\"\nregex = \"([0-9.\"\n")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            invalid.contains("not a valid regular expression"),
+            "{invalid}"
+        );
     }
 
     #[test]
     fn target_paths_must_be_inside_the_package() {
-        let error = target_config(
-            "path = \"other/version.toml\"\nformat = \"toml\"\nkey = \"version\"\n",
-        )
-        .unwrap_err()
-        .to_string();
+        let error =
+            target_config("path = \"other/version.toml\"\nformat = \"toml\"\nkey = \"version\"\n")
+                .unwrap_err()
+                .to_string();
         assert!(error.contains("must be inside the package path"), "{error}");
     }
 
@@ -1288,7 +1303,10 @@ key = "project.version"
         )
         .unwrap_err()
         .to_string();
-        assert!(duplicate_key.contains("duplicates version.packages[0].files[0]"), "{duplicate_key}");
+        assert!(
+            duplicate_key.contains("duplicates version.packages[0].files[0]"),
+            "{duplicate_key}"
+        );
 
         let duplicate_regex = parse(
             r#"
@@ -1309,7 +1327,10 @@ regex = "([0-9.]+)"
         )
         .unwrap_err()
         .to_string();
-        assert!(duplicate_regex.contains("duplicates version.packages[0].files[0]"), "{duplicate_regex}");
+        assert!(
+            duplicate_regex.contains("duplicates version.packages[0].files[0]"),
+            "{duplicate_regex}"
+        );
     }
 
     #[test]
@@ -1319,8 +1340,10 @@ regex = "([0-9.]+)"
             .to_string();
         assert!(error.contains("version.packages[0].manifest"), "{error}");
 
-        parse("[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n")
-            .unwrap();
+        parse(
+            "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n",
+        )
+        .unwrap();
     }
 
     #[test]
