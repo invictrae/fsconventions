@@ -232,7 +232,7 @@ fn conventions_error(error: fsconventions::Error) -> Error {
     }
 }
 
-fn history_error(error: &fschangelog::history::Error) -> Error {
+pub(crate) fn history_error(error: &fschangelog::history::Error) -> Error {
     match error {
         fschangelog::history::Error::Git(_) | fschangelog::history::Error::Io { .. } => {
             Error::Environment(error.to_string())

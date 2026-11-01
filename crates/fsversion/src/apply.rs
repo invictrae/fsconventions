@@ -272,12 +272,12 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
         .as_ref()
         .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo)
         .and_then(|(path, _)| path.parent())
-        .and_then(find_cargo_lock);
+        .and_then(|directory| find_cargo_lock(root, directory));
     let npm_lock_dir = manifest
         .as_ref()
         .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Npm)
         .and_then(|(path, _)| path.parent())
-        .and_then(find_npm_lock_dir);
+        .and_then(|directory| find_npm_lock_dir(root, directory));
     let npm_locks = npm_lock_dir.as_ref().map_or_else(Vec::new, |directory| {
         ["package-lock.json", "npm-shrinkwrap.json"]
             .iter()
@@ -308,16 +308,18 @@ fn ecosystem_for(path: &Path) -> Result<Ecosystem, Error> {
     }
 }
 
-fn find_cargo_lock(directory: &Path) -> Option<PathBuf> {
+fn find_cargo_lock(root: &Path, directory: &Path) -> Option<PathBuf> {
     directory
         .ancestors()
+        .take_while(|ancestor| ancestor.starts_with(root))
         .map(|ancestor| ancestor.join("Cargo.lock"))
         .find(|candidate| candidate.is_file())
 }
 
-fn find_npm_lock_dir(directory: &Path) -> Option<PathBuf> {
+fn find_npm_lock_dir(root: &Path, directory: &Path) -> Option<PathBuf> {
     directory
         .ancestors()
+        .take_while(|ancestor| ancestor.starts_with(root))
         .find(|ancestor| {
             ancestor.join("package-lock.json").is_file()
                 || ancestor.join("npm-shrinkwrap.json").is_file()
@@ -399,23 +401,27 @@ fn check_consistency(
         .first()
         .map(|target| target.relative.display().to_string())
         .unwrap_or_default();
+    let tag_label = format!(
+        "latest tag {}",
+        plan.current_tag.as_deref().unwrap_or_default()
+    );
     for (index, (target, value)) in targets.iter().zip(values).enumerate() {
-        let (first, first_label) = if index == 0 {
-            (
-                current,
-                format!(
-                    "latest tag {}",
-                    plan.current_tag.as_deref().unwrap_or_default()
-                ),
-            )
-        } else {
-            (authoritative, format!("from `{authoritative_path}`"))
-        };
-        if value.cmp_precedence(first).is_eq() || value.cmp_precedence(next).is_eq() {
+        let at_next = value.cmp_precedence(next).is_eq();
+        let at_current = value.cmp_precedence(current).is_eq();
+        if index == 0 {
+            if at_next || at_current {
+                continue;
+            }
+            return Err(Error::Repository(format!(
+                "`{}` holds {value}; expected {current} ({tag_label}) or {next} (next)",
+                target.relative.display()
+            )));
+        }
+        if at_next || at_current || value.cmp_precedence(authoritative).is_eq() {
             continue;
         }
         return Err(Error::Repository(format!(
-            "`{}` holds {value}; expected {first} ({first_label}) or {next} (next)",
+            "`{}` holds {value}; expected {authoritative} (from `{authoritative_path}`), {current} ({tag_label}), or {next} (next)",
             target.relative.display()
         )));
     }
@@ -446,12 +452,7 @@ fn prepare_changelog(
     };
     let rendered =
         fschangelog::release_section(repository, package, &loaded.config, next, &plan.date)
-            .map_err(|error| match error {
-                fschangelog::history::Error::Git(_) | fschangelog::history::Error::Io { .. } => {
-                    Error::Environment(error.to_string())
-                }
-                _ => Error::Repository(error.to_string()),
-            })?;
+            .map_err(|error| crate::plan::history_error(&error))?;
     Ok(ChangelogPlan {
         path,
         relative,
@@ -524,10 +525,11 @@ fn write_cargo_lock(
             let matches = package.get("name").and_then(Item::as_str) == Some(name)
                 && package.get("source").is_none();
             if matches {
-                package.insert(
-                    "version",
-                    toml_edit::value(next_version(context.plan)?.to_string()),
-                );
+                let mut value = toml_edit::Value::from(next_version(context.plan)?.to_string());
+                if let Some(old) = package.get("version").and_then(Item::as_value) {
+                    *value.decor_mut() = old.decor().clone();
+                }
+                package.insert("version", Item::Value(value));
                 changed = true;
             }
         }
@@ -811,7 +813,11 @@ fn apply_edit(text: &str, target: &TargetFile, next: &Version) -> Result<String,
                     target.relative.display()
                 ))
             })?;
-            *item = toml_edit::value(next.to_string());
+            let mut value = toml_edit::Value::from(next.to_string());
+            if let Some(old) = item.as_value() {
+                *value.decor_mut() = old.decor().clone();
+            }
+            *item = Item::Value(value);
             Ok(document.to_string())
         }
         TargetFormat::Json => {

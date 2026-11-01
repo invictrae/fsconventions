@@ -33,7 +33,7 @@ fn cargo_repository() -> Result<common::Fixture, Box<dyn Error>> {
         &[
             (
                 "Cargo.toml",
-                "# keep this comment\n[package]\nname = \"demo\"\nversion = \"1.0.0\"\nedition = \"2021\"\n",
+                "# keep this comment\n[package]\nname = \"demo\"\nversion = \"1.0.0\" # keep in sync\nedition = \"2021\"\n",
             ),
             (
                 "Cargo.lock",
@@ -126,6 +126,7 @@ fn toml_manifest_and_cargo_lock_receive_the_next_version() {
     let manifest = read(&fixture.path().join("Cargo.toml")).unwrap();
     assert!(manifest.contains("# keep this comment"), "{manifest}");
     assert!(manifest.contains("version = \"1.1.0\""), "{manifest}");
+    assert!(manifest.contains("# keep in sync"), "{manifest}");
     assert!(manifest.contains("name = \"demo\""), "{manifest}");
     assert!(manifest.contains("edition = \"2021\""), "{manifest}");
     let lock = read(&fixture.path().join("Cargo.lock")).unwrap();
@@ -621,4 +622,65 @@ regex = '''(?m)^const Version = "([0-9.]+)"$'''
             .contains("Version = \"1.1.0\""),
         "the version write was lost"
     );
+}
+
+#[test]
+fn a_partially_written_release_resumes() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[
+                (
+                    "api/pyproject.toml",
+                    "[project]\nname = \"api\"\nversion = \"1.2.3\"\n",
+                ),
+                ("api/version.go", "const Version = \"1.2.3\"\n"),
+                ("api/src/lib.rs", "pub fn api() {}\n"),
+            ],
+        )
+        .unwrap();
+    fixture.tag("v1.2.3", 1).unwrap();
+    fixture
+        .commit_files(
+            "feat(api): grow\n",
+            2,
+            &[("api/src/lib.rs", "pub fn api() {}\npub fn grow() {}\n")],
+        )
+        .unwrap();
+    fs::write(
+        fixture.path().join("conventions.toml"),
+        r#"
+[[version.packages]]
+name = "api"
+path = "api"
+manifest = "none"
+
+[[version.packages.files]]
+path = "api/pyproject.toml"
+format = "toml"
+key = "project.version"
+
+[[version.packages.files]]
+path = "api/version.go"
+format = "regex"
+regex = '''(?m)^const Version = "([0-9.]+)"$'''
+"#,
+    )
+    .unwrap();
+    fs::write(
+        fixture.path().join("api/pyproject.toml"),
+        "[project]\nname = \"api\"\nversion = \"1.3.0\"\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        read(&fixture.path().join("api/version.go")).unwrap(),
+        "const Version = \"1.3.0\"\n"
+    );
+    assert!(stderr(&output).contains("wrote api/version.go"));
 }

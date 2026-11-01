@@ -65,18 +65,7 @@ pub fn section(
             previous.map(|pair| pair.0.commit.clone()),
         )
     } else {
-        let tip = repository.head()?;
-        let reachable = repository.reachable_from(&tip)?;
-        let candidates = candidates(&template, &tags, &reachable)?;
-        let previous = candidates.last().map(|(tag, _)| *tag);
-        let release = Release {
-            version: None,
-            tag: None,
-            previous_tag: previous.map(|tag| tag.name.clone()),
-            date: None,
-            sections: Vec::new(),
-        };
-        (release, tip, previous.map(|tag| tag.commit.clone()))
+        head_release(repository, &tags, &template, None)?
     };
 
     let commits = repository.commits_between(&tip, hidden.as_deref(), scope)?;
@@ -108,24 +97,35 @@ pub fn release_section(
         .map_err(|error| Error::Invalid(error.to_string()))?;
     let tags = repository.tags()?;
     let scope = (!package.path.as_os_str().is_empty()).then_some(package.path.as_path());
-    let tip = repository.head()?;
-    let reachable = repository.reachable_from(&tip)?;
-    let candidates = candidates(&template, &tags, &reachable)?;
-    let previous = candidates.last().map(|(tag, _)| *tag);
-    let mut release = Release {
-        version: Some(version.to_string()),
-        tag: Some(template.format(version)),
-        previous_tag: previous.map(|tag| tag.name.clone()),
-        date: Some(date.to_owned()),
-        sections: Vec::new(),
-    };
-    let hidden = previous.map(|tag| tag.commit.clone());
+    let (mut release, tip, hidden) =
+        head_release(repository, &tags, &template, Some((version, date)))?;
     let commits = repository.commits_between(&tip, hidden.as_deref(), scope)?;
     release.sections = sections(&commits, &config.changelog);
     Ok(Rendered {
         text: release.render(base.as_deref()),
         linked: base.is_some(),
     })
+}
+
+/// Builds the release at `HEAD`, optionally as a planned release with a version and date.
+fn head_release(
+    repository: &Repository,
+    tags: &[Tag],
+    template: &TagTemplate,
+    planned: Option<(&Version, &str)>,
+) -> Result<(Release, String, Option<String>), Error> {
+    let tip = repository.head()?;
+    let reachable = repository.reachable_from(&tip)?;
+    let candidates = candidates(template, tags, &reachable)?;
+    let previous = candidates.last().map(|(tag, _)| *tag);
+    let release = Release {
+        version: planned.map(|(version, _)| version.to_string()),
+        tag: planned.map(|(version, _)| template.format(version)),
+        previous_tag: previous.map(|tag| tag.name.clone()),
+        date: planned.map(|(_, date)| date.to_owned()),
+        sections: Vec::new(),
+    };
+    Ok((release, tip, previous.map(|tag| tag.commit.clone())))
 }
 
 /// Returns the reachable tags matching the template, in precedence order.

@@ -59,32 +59,33 @@ fschangelog --package api --version 1.2.0 -o crates/api/CHANGELOG.md
 
 A commit belongs to a package when it changes a file below that package's declared directory. Render each package into its own changelog file. Nothing is written at the repository root. Once several packages are declared you must pass `--package`, and an unknown name exits 2.
 
-## Planning a release
+## Releasing a package
 
-`fsversion` prints the next version of one package from its reachable tags and the commits since the last one. It writes nothing.
+`fsversion` computes one package's next version from its tags and commits, then writes it.
 
 ```sh
-fsversion --package api
-fsversion --package api --dry-run --json
+fsversion --package api                  # write version files
+fsversion --package api --changelog      # also insert the changelog section
+fsversion --package api --dry-run --json # check only
 ```
 
-The plan line reads `api 1.2.3 -> 1.3.0 (minor)`, or `api -> 0.1.0 (minor)` on a first release, or `api: nothing to release` when no commit changes the version. `--dry-run` adds the `dry-run: ` prefix. `--json` prints one object with the package, current and next versions, bump, tag, commit count, dry-run and clean flags, steps, and dependents.
+It prints `api 1.2.3 -> 1.3.0 (minor)`, `api -> 0.1.0 (minor)` on a first release, or `api: nothing to release`. `--json` prints one object with the plan, `steps`, and `dependents`; `--dry-run` writes nothing.
 
-The greatest reachable tag naming `[version].tag-template` is the current version. Its `{version}` capture must be a semantic version, two reachable tags may not share a precedence, and a match without a parseable capture stops the run.
+fsversion writes the next version to the manifest and every `[[version.packages.files]]` target. A target is a TOML key, a JSON key, or a regex with one capture group. It trusts the manifest version; if there is no manifest, it trusts the first target. Every target must already hold the tag version or the next one. It also rewrites this package's entry in Cargo.lock and its npm lockfiles, without touching dependency versions. `write-version = false` skips these writes.
+
+The current version is the greatest reachable tag matching `[version].tag-template`. A `feat` bumps minor, `fix` patch, and a breaking change major (minor on `0.y.z`); everything else bumps nothing, and reverts cancel their targets.
 
 ```toml
 [version]
 tag-template = "{package}-v{version}"
 first-version = "0.1.0"
-breaking-pre-1 = "minor"   # or "major", which gives 1.0.0 for a 0.x break
+breaking-pre-1 = "minor"   # or "major": 1.0.0 for a 0.x break
 
 [version.type-bumps]
-security = "patch"         # minor, patch, or none; a breaking marker still wins
+security = "patch"         # minor, patch, or none; breaking still wins
 ```
 
-A package without a tag releases `first-version` exactly. A `feat` bumps the minor, a `fix` the patch, anything else nothing, and a breaking change the major, or the minor when the base is `0.y.z`. Reverts cancel the commits they name, and two reverts of the same commit restore it.
-
-Not a repository, a bare repository, a detached `HEAD`, an unfinished merge, rebase, cherry-pick, or revert, and an unparsable or duplicated tag exit 1.
+Not a repository, a detached `HEAD`, an unfinished merge/rebase/cherry-pick/revert, or an unparsable or duplicated tag exits 1.
 
 ## Linting commit messages
 
