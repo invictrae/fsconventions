@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use semver::Version;
+use semver::{BuildMetadata, Prerelease, Version};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -370,6 +370,12 @@ impl Config {
         {
             "{package}-v{version}".clone_into(&mut config.version.tag_template);
         }
+        if config.version.first_version.pre != Prerelease::EMPTY {
+            return Err(config_error(
+                "version.first-version: must not be a prerelease".to_owned(),
+            ));
+        }
+        config.version.first_version.build = BuildMetadata::EMPTY;
         config.validate()?;
         Ok(config)
     }
@@ -408,6 +414,23 @@ impl Config {
                 return Err(config_error(format!("commit.{key}: must be at least 1")));
             }
         }
+        crate::tag::validate(
+            &self.version.tag_template,
+            self.version.packages.len() > 1,
+        )?;
+        for (kind, _) in &self.version.type_bumps {
+            if kind == "revert" {
+                return Err(config_error(
+                    "version.type-bumps.revert: reverts toggle their target and are never configurable"
+                        .to_owned(),
+                ));
+            }
+            if !self.commit.types.iter().any(|accepted| accepted == kind) {
+                return Err(config_error(format!(
+                    "version.type-bumps.{kind}: `{kind}` is not one of commit.types"
+                )));
+            }
+        }
         self.validate_sections()?;
         self.validate_packages()
     }
@@ -416,6 +439,20 @@ impl Config {
         let mut names = HashSet::new();
         let mut paths: Vec<(usize, &Path)> = Vec::new();
         for (index, package) in self.version.packages.iter().enumerate() {
+            let mut characters = package.name.chars();
+            let valid_name = characters.next().is_some_and(|first| {
+                first.is_ascii_lowercase() || first.is_ascii_digit()
+            }) && characters.all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || matches!(character, '.' | '_' | '-')
+            });
+            if !valid_name {
+                return Err(config_error(format!(
+                    "version.packages[{index}].name: `{}` must match `^[a-z0-9][a-z0-9._-]*$`",
+                    package.name
+                )));
+            }
             if !names.insert(package.name.as_str()) {
                 return Err(config_error(format!(
                     "version.packages[{index}].name: `{}` is duplicated",

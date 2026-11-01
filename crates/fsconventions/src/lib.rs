@@ -1,19 +1,26 @@
 //! Shared commit grammar, config, and diagnostics for the fscommit suite.
 
+pub mod bump;
 pub mod commit;
 pub mod config;
 pub mod diagnostic;
+pub mod tag;
 
+pub use bump::{
+    Analysis, Bump, CommitDisposition, CommitInput, Disposition, IgnoreReason, RevertOutcome,
+    analyze,
+};
 pub use commit::{CommitMessage, HeaderError, HeaderErrorKind, parse};
 pub use config::{
     BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, LoadedConfig, Manifest,
     Package, ResolvedPackage, Target, TargetFormat, TypeBump, VersionConfig, load,
 };
 pub use diagnostic::Diagnostic;
+pub use tag::{TagMatch, TagTemplate, TaggedVersion};
 
 use std::path::PathBuf;
 
-/// Errors produced while loading configuration or reading files.
+/// Errors produced while loading configuration, reading files, or reading tags.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -21,6 +28,12 @@ pub enum Error {
     #[error("{message}")]
     Config {
         /// What is wrong, naming the offending path.
+        message: String,
+    },
+    /// A tag matched a template but could not supply a version.
+    #[error("{message}")]
+    InvalidTag {
+        /// What is wrong, naming the offending tag.
         message: String,
     },
     /// A file could not be read.
