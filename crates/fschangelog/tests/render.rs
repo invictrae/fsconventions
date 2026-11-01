@@ -60,6 +60,11 @@ fn two_packages() -> Result<(common::Fixture, Config), Box<dyn Error>> {
         1_793_275_200,
         &[("crates/api/src/lib.rs", "pub fn serve(body: &str) {}\n")],
     )?;
+    fixture.commit_files(
+        "feat: document the repository\n",
+        1_793_361_600,
+        &[("README.md", "Two packages, two changelogs.\n")],
+    )?;
     let config = Config::from_toml(
         r#"
 [[version.packages]]
@@ -229,6 +234,16 @@ fn each_package_renders_only_its_own_commits() {
     assert!(!api.text.contains("render pages"), "{}", api.text);
     assert!(web.text.contains("render pages"), "{}", web.text);
     assert!(!web.text.contains("serve JSON"), "{}", web.text);
+    assert!(
+        !api.text.contains("document the repository"),
+        "{}",
+        api.text
+    );
+    assert!(
+        !web.text.contains("document the repository"),
+        "{}",
+        web.text
+    );
 }
 
 #[test]
