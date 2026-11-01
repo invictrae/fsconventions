@@ -500,6 +500,8 @@ mod tests {
             ("1.2.3-rc.1", Bump::Minor, &minor, "1.3.0"),
             ("1.2.3-rc.1", Bump::Patch, &minor, "1.2.3"),
             ("0.2.3-rc.1", Bump::Major, &minor, "0.3.0"),
+            ("0.2.3-rc.1", Bump::Major, &major, "1.0.0"),
+            ("0.0.3-rc.1", Bump::Major, &major, "1.0.0"),
             ("0.2.3-rc.1", Bump::Minor, &minor, "0.3.0"),
             ("0.2.3-rc.1", Bump::Patch, &minor, "0.2.3"),
             ("0.0.3-rc.1", Bump::Major, &minor, "0.1.0"),

@@ -120,6 +120,22 @@ fn no_releasable_commits_is_a_successful_noop() {
 }
 
 #[test]
+fn a_tagless_repository_without_releasable_commits_is_a_noop() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture.commit("chore: start\n", 1).unwrap();
+
+    let loaded = loaded(fixture.path(), "").unwrap();
+    let packages = packages(&loaded).unwrap();
+    let repository = Repository::discover(fixture.path()).unwrap();
+    let plan = plan(&repository, &loaded, packages.first().unwrap(), false).unwrap();
+
+    assert_eq!(plan.current, None);
+    assert_eq!(plan.next, None);
+    assert_eq!(plan.bump, Bump::None);
+    assert_eq!(plan.steps, Vec::new());
+}
+
+#[test]
 fn a_revert_cancels_its_target() {
     let mut fixture = common::Fixture::init().unwrap();
     fixture.commit("chore: start\n", 1).unwrap();
