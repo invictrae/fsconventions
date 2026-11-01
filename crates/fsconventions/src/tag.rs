@@ -168,7 +168,7 @@ fn split_template(template: &str) -> Result<(String, String), Error> {
                 "unknown placeholder `{token}`, only `{{package}}` and `{{version}}` are allowed"
             )));
         }
-        rest = template.get(consumed..).unwrap_or_default();
+        rest = rest.get(consumed..).unwrap_or_default();
     }
     if rest.contains('}') {
         return Err(template_error("unclosed placeholder".to_owned()));
