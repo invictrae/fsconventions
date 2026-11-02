@@ -360,11 +360,9 @@ fn read_entry(path: &Path, symlink: bool) -> Result<Option<Vec<u8>>, Error> {
     if symlink {
         return match std::fs::read_link(path) {
             Ok(target) => {
-                let mut text = target.to_string_lossy().into_owned();
+                let text = target.to_string_lossy().into_owned();
                 #[cfg(windows)]
-                {
-                    text = text.replace('\\', "/");
-                }
+                let text = text.replace('\\', "/");
                 Ok(Some(text.into_bytes()))
             }
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
