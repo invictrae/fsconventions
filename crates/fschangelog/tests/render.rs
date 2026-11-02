@@ -89,6 +89,7 @@ fn package(fixture: &common::Fixture, name: &str) -> ResolvedPackage {
         changelog: None,
         files: Vec::new(),
         lockfiles: Vec::new(),
+        dependents: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn root_package(fixture: &common::Fixture) -> ResolvedPackage {
         changelog: None,
         files: Vec::new(),
         lockfiles: Vec::new(),
+        dependents: None,
     }
 }
 

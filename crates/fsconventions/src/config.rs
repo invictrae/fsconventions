@@ -39,7 +39,7 @@ const VERSION_KEYS: [&str; 8] = [
     "type-bumps",
     "packages",
 ];
-const PACKAGE_KEYS: [&str; 8] = [
+const PACKAGE_KEYS: [&str; 9] = [
     "name",
     "path",
     "manifest",
@@ -48,9 +48,19 @@ const PACKAGE_KEYS: [&str; 8] = [
     "exclude",
     "files",
     "lockfiles",
+    "dependents",
 ];
 const TARGET_KEYS: [&str; 4] = ["path", "format", "key", "regex"];
 const LOCKFILE_KEYS: [&str; 5] = ["path", "format", "key", "where", "absent"];
+const DEPENDENT_KEYS: [&str; 6] = [
+    "manifest",
+    "name-key",
+    "tables",
+    "requirement",
+    "rename-key",
+    "workspace",
+];
+const WORKSPACE_KEYS: [&str; 2] = ["table", "marker"];
 
 /// House-style rules for `fscommit`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -196,6 +206,9 @@ pub struct Package {
     /// Lockfile rules, in declaration order.
     #[serde(default)]
     pub lockfiles: Vec<LockfileRule>,
+    /// How the manifest is read for the dependents scan.
+    #[serde(default)]
+    pub dependents: Option<Dependents>,
 }
 
 /// One declarative rule for rewriting a package's entry in a lockfile.
@@ -214,6 +227,48 @@ pub struct LockfileRule {
     /// Field names the selected object must not have.
     #[serde(default)]
     pub absent: Vec<String>,
+}
+
+/// How a package's manifest is read for the dependents scan.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Dependents {
+    /// Repository-root-relative manifest path.
+    pub manifest: PathBuf,
+    /// Dotted key of the package's name in the manifest.
+    pub name_key: String,
+    /// Dotted table paths whose entries are dependencies.
+    #[serde(default)]
+    pub tables: Vec<String>,
+    /// Requirement syntax; required when `tables` is not empty.
+    #[serde(default)]
+    pub requirement: Option<Requirement>,
+    /// Dotted key of a dependency entry's rename field.
+    #[serde(default)]
+    pub rename_key: Option<String>,
+    /// Workspace inheritance lookup.
+    #[serde(default)]
+    pub workspace: Option<Workspace>,
+}
+
+/// The requirement syntax a dependents section reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Requirement {
+    /// Cargo's `VersionReq`.
+    Cargo,
+    /// npm's range syntax.
+    Npm,
+}
+
+/// Where a dependency requirement is inherited from.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct Workspace {
+    /// Dotted table path in the workspace root manifest.
+    pub table: String,
+    /// Field set to `true` when the requirement is inherited.
+    pub marker: String,
 }
 
 /// Where a package's authoritative `Cargo.toml` or `package.json` lives.
@@ -309,6 +364,8 @@ pub struct ResolvedPackage {
     pub files: Vec<Target>,
     /// Lockfile rules in declaration order.
     pub lockfiles: Vec<LockfileRule>,
+    /// How the manifest is read for the dependents scan.
+    pub dependents: Option<Dependents>,
 }
 
 impl LoadedConfig {
@@ -333,6 +390,7 @@ impl LoadedConfig {
                 changelog: None,
                 files: Vec::new(),
                 lockfiles: Vec::new(),
+                dependents: None,
             }]);
         }
         self.config
@@ -361,6 +419,7 @@ impl LoadedConfig {
                     changelog: package.changelog.clone(),
                     files: package.files.clone(),
                     lockfiles: package.lockfiles.clone(),
+                    dependents: package.dependents.clone(),
                 })
             })
             .collect()
@@ -711,6 +770,90 @@ fn check_packages(version: &toml::Table) -> Result<(), Error> {
             }
         }
         check_lockfiles(table, &prefix)?;
+        check_dependents(table, &prefix)?;
+    }
+    Ok(())
+}
+
+fn check_dependents(package: &toml::Table, prefix: &str) -> Result<(), Error> {
+    let Some(dependents) = package.get("dependents") else {
+        return Ok(());
+    };
+    let Some(dependents) = dependents.as_table() else {
+        return Err(config_error(format!("{prefix}.dependents: expected a table")));
+    };
+    let prefix = format!("{prefix}.dependents");
+    reject_unknown(dependents, &DEPENDENT_KEYS, &prefix)?;
+    let Some(manifest) = dependents.get("manifest") else {
+        return Err(config_error(format!("{prefix}.manifest: required")));
+    };
+    let Some(manifest) = manifest.as_str() else {
+        return Err(config_error(format!("{prefix}.manifest: must be a string")));
+    };
+    check_relative(Path::new(manifest), &format!("{prefix}.manifest"))?;
+    let extension = Path::new(manifest).extension().and_then(OsStr::to_str);
+    if !matches!(extension, Some("toml" | "json")) {
+        return Err(config_error(format!(
+            "{prefix}.manifest: `{manifest}` must end in `.toml` or `.json`"
+        )));
+    }
+    let Some(name_key) = dependents.get("name-key") else {
+        return Err(config_error(format!("{prefix}.name-key: required")));
+    };
+    let Some(name_key) = name_key.as_str() else {
+        return Err(config_error(format!("{prefix}.name-key: must be a string")));
+    };
+    check_key_without_wildcard(name_key, &format!("{prefix}.name-key"))?;
+    let tables = dependents.get("tables").and_then(toml::Value::as_array);
+    if let Some(tables) = tables {
+        for (index, table) in tables.iter().enumerate() {
+            let Some(table) = table.as_str() else {
+                return Err(config_error(format!(
+                    "{prefix}.tables[{index}]: must be a string"
+                )));
+            };
+            check_table_key(table, &format!("{prefix}.tables[{index}]"))?;
+        }
+    }
+    let has_tables = tables.is_some_and(|tables| !tables.is_empty());
+    match dependents.get("requirement") {
+        Some(requirement) if !matches!(requirement.as_str(), Some("cargo" | "npm")) => {
+            let shown = requirement
+                .as_str()
+                .map_or_else(|| requirement.to_string(), str::to_owned);
+            return Err(config_error(format!(
+                "{prefix}.requirement: `{shown}` must be `cargo` or `npm`"
+            )));
+        }
+        None if has_tables => {
+            return Err(config_error(format!(
+                "{prefix}.requirement: required when `tables` is not empty"
+            )));
+        }
+        _ => {}
+    }
+    if let Some(rename_key) = dependents.get("rename-key") {
+        let Some(rename_key) = rename_key.as_str() else {
+            return Err(config_error(format!("{prefix}.rename-key: must be a string")));
+        };
+        check_key_without_wildcard(rename_key, &format!("{prefix}.rename-key"))?;
+    }
+    if let Some(workspace) = dependents.get("workspace") {
+        let Some(workspace) = workspace.as_table() else {
+            return Err(config_error(format!("{prefix}.workspace: expected a table")));
+        };
+        reject_unknown(workspace, &WORKSPACE_KEYS, &format!("{prefix}.workspace"))?;
+        for field in WORKSPACE_KEYS {
+            let Some(value) = workspace.get(field) else {
+                return Err(config_error(format!("{prefix}.workspace.{field}: required")));
+            };
+            let Some(value) = value.as_str() else {
+                return Err(config_error(format!(
+                    "{prefix}.workspace.{field}: must be a string"
+                )));
+            };
+            check_key_without_wildcard(value, &format!("{prefix}.workspace.{field}"))?;
+        }
     }
     Ok(())
 }
@@ -883,7 +1026,7 @@ const fn format_name(format: TargetFormat) -> &'static str {
 }
 
 fn check_key(key: &str, label: &str) -> Result<(), Error> {
-    if !valid_key(key) {
+    if !valid_key(key, Wildcard::Inner) {
         return Err(config_error(format!(
             "{label}: `{key}` must be dotted segments of bare names, quoted strings, or `*`"
         )));
@@ -891,14 +1034,50 @@ fn check_key(key: &str, label: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn valid_key(key: &str) -> bool {
+fn check_table_key(key: &str, label: &str) -> Result<(), Error> {
+    if !valid_key(key, Wildcard::Anywhere) {
+        return Err(config_error(format!(
+            "{label}: `{key}` must be dotted segments of bare names, quoted strings, or `*`"
+        )));
+    }
+    Ok(())
+}
+
+fn check_key_without_wildcard(key: &str, label: &str) -> Result<(), Error> {
+    if !valid_key(key, Wildcard::Forbidden) {
+        return Err(config_error(format!(
+            "{label}: `{key}` must be dotted segments of bare names or quoted strings"
+        )));
+    }
+    Ok(())
+}
+
+/// Where `*` may appear in a key.
+#[derive(Clone, Copy)]
+enum Wildcard {
+    /// Nowhere.
+    Forbidden,
+    /// Every segment but the last, which names a field to set.
+    Inner,
+    /// Any segment, including the last, which names a table.
+    Anywhere,
+}
+
+fn valid_key(key: &str, wildcard: Wildcard) -> bool {
     let mut rest = key;
     loop {
-        let Some((after, wildcard)) = key_segment(rest) else {
+        let Some((after, is_wildcard)) = key_segment(rest) else {
             return false;
         };
-        if after.is_empty() {
-            return !wildcard;
+        if is_wildcard && matches!(wildcard, Wildcard::Forbidden) {
+            return false;
+        }
+        let trailing = after.is_empty();
+        if trailing && is_wildcard && matches!(wildcard, Wildcard::Inner) {
+            return false;
+        }
+        if trailing {
+            return true;
         }
         let Some(after) = after.strip_prefix('.') else {
             return false;
@@ -1511,6 +1690,208 @@ regex = "VERSION: &str = \"([0-9.]+)\""
         target_key("project.version").unwrap();
     }
 
+    fn dependents_config(lines: &str) -> Result<Config, Error> {
+        parse(&format!(
+            "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[version.packages.dependents]\n{lines}"
+        ))
+    }
+
+    fn dependents_with(lines: &str) -> Result<Config, Error> {
+        dependents_config(&format!(
+            "manifest = \"api/Cargo.toml\"\nname-key = \"package.name\"\n{lines}"
+        ))
+    }
+
+    #[test]
+    fn a_cargo_dependents_section_parses() {
+        let config = dependents_config(
+            "manifest = \"api/Cargo.toml\"\nname-key = \"package.name\"\ntables = [\"dependencies\", \"target.*.dependencies\"]\nrequirement = \"cargo\"\nrename-key = \"package\"\nworkspace = { table = \"workspace.dependencies\", marker = \"workspace\" }\n",
+        )
+        .unwrap();
+        let dependents = config.version.packages[0].dependents.as_ref().unwrap();
+        assert_eq!(dependents.manifest, Path::new("api/Cargo.toml"));
+        assert_eq!(dependents.name_key, "package.name");
+        assert_eq!(dependents.tables, ["dependencies", "target.*.dependencies"]);
+        assert_eq!(dependents.requirement, Some(Requirement::Cargo));
+        assert_eq!(dependents.rename_key.as_deref(), Some("package"));
+        let workspace = dependents.workspace.as_ref().unwrap();
+        assert_eq!(workspace.table, "workspace.dependencies");
+        assert_eq!(workspace.marker, "workspace");
+    }
+
+    #[test]
+    fn an_npm_dependents_section_parses() {
+        let config = dependents_config(
+            "manifest = \"api/package.json\"\nname-key = \"name\"\ntables = [\"dependencies\", \"devDependencies\", \"peerDependencies\", \"optionalDependencies\"]\nrequirement = \"npm\"\n",
+        )
+        .unwrap();
+        let dependents = config.version.packages[0].dependents.as_ref().unwrap();
+        assert_eq!(dependents.manifest, Path::new("api/package.json"));
+        assert_eq!(dependents.name_key, "name");
+        assert_eq!(dependents.tables.len(), 4);
+        assert_eq!(dependents.requirement, Some(Requirement::Npm));
+        assert!(dependents.rename_key.is_none());
+        assert!(dependents.workspace.is_none());
+    }
+
+    #[test]
+    fn dependents_manifests_must_be_relative_toml_or_json() {
+        for manifest in [
+            "",
+            "/api/Cargo.toml",
+            "../Cargo.toml",
+            "api/Cargo.yaml",
+            "api/Cargo.TOML",
+        ] {
+            let error = dependents_config(&format!(
+                "manifest = \"{manifest}\"\nname-key = \"package.name\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("version.packages[0].dependents.manifest"),
+                "{error}"
+            );
+        }
+        let missing = dependents_config("name-key = \"package.name\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("version.packages[0].dependents.manifest"),
+            "{missing}"
+        );
+        let extension = dependents_config(
+            "manifest = \"api/Cargo.yaml\"\nname-key = \"package.name\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            extension.contains("must end in `.toml` or `.json`"),
+            "{extension}"
+        );
+    }
+
+    #[test]
+    fn dependents_keys_are_validated() {
+        let name_key = dependents_config("manifest = \"api/Cargo.toml\"\nname-key = \"a..b\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            name_key.contains("version.packages[0].dependents.name-key"),
+            "{name_key}"
+        );
+
+        let table = dependents_with("tables = [\"a..b\"]\nrequirement = \"cargo\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            table.contains("version.packages[0].dependents.tables[0]"),
+            "{table}"
+        );
+
+        let rename_key = dependents_with("rename-key = \"a b\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rename_key.contains("version.packages[0].dependents.rename-key"),
+            "{rename_key}"
+        );
+
+        let workspace_table =
+            dependents_with("workspace = { table = \"a..b\", marker = \"workspace\" }\n")
+                .unwrap_err()
+                .to_string();
+        assert!(
+            workspace_table.contains("version.packages[0].dependents.workspace.table"),
+            "{workspace_table}"
+        );
+
+        let workspace_marker = dependents_with(
+            "workspace = { table = \"workspace.dependencies\", marker = \"a..b\" }\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            workspace_marker.contains("version.packages[0].dependents.workspace.marker"),
+            "{workspace_marker}"
+        );
+
+        let unknown = dependents_with("unknown = 1\n").unwrap_err().to_string();
+        assert!(
+            unknown.contains("unknown key `version.packages[0].dependents.unknown`"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn dependents_keys_reject_wildcards_except_tables() {
+        for (field, value) in [
+            ("name-key", "\"package.*\""),
+            ("rename-key", "\"*\""),
+            (
+                "workspace",
+                "{ table = \"workspace.*\", marker = \"workspace\" }",
+            ),
+            (
+                "workspace",
+                "{ table = \"workspace.dependencies\", marker = \"*\" }",
+            ),
+        ] {
+            let name_key = if field == "name-key" {
+                ""
+            } else {
+                "name-key = \"package.name\"\n"
+            };
+            let error = dependents_config(&format!(
+                "manifest = \"api/Cargo.toml\"\n{name_key}{field} = {value}\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains(&format!("version.packages[0].dependents.{field}")),
+                "{error}"
+            );
+            assert!(
+                error.contains("must be dotted segments of bare names or quoted strings"),
+                "{error}"
+            );
+        }
+        for tables in [
+            "[\"target.*.dependencies\"]",
+            "[\"target.*\"]",
+            "[\"dependencies.*\"]",
+            "[\"*\"]",
+        ] {
+            dependents_with(&format!("tables = {tables}\nrequirement = \"cargo\"\n")).unwrap();
+        }
+    }
+
+    #[test]
+    fn dependents_requirement_is_required_with_tables() {
+        let missing = dependents_with("tables = [\"dependencies\"]\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("version.packages[0].dependents.requirement"),
+            "{missing}"
+        );
+        assert!(
+            missing.contains("required when `tables` is not empty"),
+            "{missing}"
+        );
+
+        let unknown = dependents_with("tables = [\"dependencies\"]\nrequirement = \"yarn\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unknown.contains("version.packages[0].dependents.requirement"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("must be `cargo` or `npm`"), "{unknown}");
+
+        dependents_with("tables = []\n").unwrap();
+    }
+
     #[test]
     fn regex_targets_need_exactly_one_capture_group() {
         let none =
@@ -1672,6 +2053,34 @@ key = "packages[\"{path}\"].version"
         assert_eq!(lockfiles.len(), 2);
         assert_eq!(lockfiles[0].path, Path::new("Cargo.lock"));
         assert_eq!(lockfiles[1].path, Path::new("package-lock.json"));
+    }
+
+    #[test]
+    fn resolved_packages_carry_the_dependents_section() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("crates/api")).unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            r#"
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[version.packages.dependents]
+manifest = "crates/api/Cargo.toml"
+name-key = "package.name"
+tables = ["dependencies"]
+requirement = "cargo"
+"#,
+        )
+        .unwrap();
+
+        let packages = load(root, None).unwrap().packages().unwrap();
+        let dependents = packages[0].dependents.as_ref().unwrap();
+        assert_eq!(dependents.manifest, Path::new("crates/api/Cargo.toml"));
+        assert_eq!(dependents.requirement, Some(Requirement::Cargo));
     }
 
     #[test]
