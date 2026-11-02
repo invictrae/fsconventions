@@ -1498,6 +1498,15 @@ regex = "VERSION: &str = \"([0-9.]+)\""
                 error.contains("version.packages[0].files[0].key"),
                 "{error}"
             );
+            let rule = lockfile_config(&format!(
+                "path = \"Cargo.lock\"\nformat = \"toml\"\nkey = '{key}'\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                rule.contains("version.packages[0].lockfiles[0].key"),
+                "{rule}"
+            );
         }
         target_key("project.version").unwrap();
     }
