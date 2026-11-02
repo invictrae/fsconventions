@@ -11,7 +11,7 @@ members = [
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
-repository = "https://github.com/invictrae/fscommit"
+repository = "https://github.com/invictrae/fsconventions"
 
 [workspace.dependencies]
 fschangelog = { path = "crates/fschangelog", version = "0.1.0" }

@@ -1,4 +1,4 @@
-# fscommit
+# fsconventions
 
 A modular suite of Rust tools for Conventional Commits.
 

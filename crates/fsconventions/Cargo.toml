@@ -1,7 +1,7 @@
 [package]
 name = "fsconventions"
 version = "0.1.0"
-description = "Shared commit grammar, bump policy, tag templates, config, and diagnostics for the fscommit suite."
+description = "Shared commit grammar, bump policy, tag templates, config, and diagnostics for the fsconventions suite."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
