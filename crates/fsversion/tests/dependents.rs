@@ -859,7 +859,11 @@ fn a_released_package_without_a_name_is_a_note() {
 #[test]
 fn the_report_does_not_change_the_exit_code() {
     let mut fixture = common::Fixture::init().unwrap();
-    let config = config(&[cargo("api", "crates/api"), cargo("web", "crates/web")]);
+    let api = format!(
+        "{}\n[[version.packages.files]]\npath = \"crates/api/Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
+        cargo("api", "crates/api")
+    );
+    let config = config(&[api, cargo("web", "crates/web")]);
     fixture
         .commit_files(
             "chore: start\n",

@@ -246,6 +246,10 @@ fn changelog_adds_a_step_and_dry_run_reports_each_write() {
             1,
             &[
                 (
+                    "conventions.toml",
+                    "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
+                ),
+                (
                     "Cargo.toml",
                     "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
                 ),
@@ -304,7 +308,7 @@ fn an_apply_failure_emits_no_json() {
         .unwrap();
     fs::write(
         fixture.path().join("conventions.toml"),
-        "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n",
+        "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.files]]\npath = \"api/Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
     )
     .unwrap();
 
@@ -323,6 +327,10 @@ fn json_lists_the_commit_and_tag_steps() {
             "chore: start\n",
             1,
             &[
+                (
+                    "conventions.toml",
+                    "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
+                ),
                 (
                     "Cargo.toml",
                     "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",

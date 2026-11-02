@@ -12,9 +12,9 @@ pub use bump::{
 };
 pub use commit::{CommitMessage, HeaderError, HeaderErrorKind, parse};
 pub use config::{
-    BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, Dependents,
-    LoadedConfig, LockfileRule, Manifest, Package, Requirement, ResolvedPackage, Target,
-    TargetFormat, TypeBump, VersionConfig, Workspace, load,
+    BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, Dependents, Key,
+    KeySegment, LoadedConfig, LockfileRule, Manifest, Package, Requirement, ResolvedPackage,
+    Target, TargetFormat, TypeBump, VersionConfig, Workspace, load,
 };
 pub use diagnostic::Diagnostic;
 pub use tag::{TagMatch, TagTemplate, TaggedVersion};

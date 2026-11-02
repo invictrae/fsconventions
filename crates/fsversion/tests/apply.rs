@@ -32,6 +32,10 @@ fn cargo_repository() -> Result<common::Fixture, Box<dyn Error>> {
         1,
         &[
             (
+                "conventions.toml",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
+            ),
+            (
                 "Cargo.toml",
                 "# keep this comment\n[package]\nname = \"demo\"\nversion = \"1.0.0\" # keep in sync\nedition = \"2021\"\n",
             ),
@@ -61,6 +65,10 @@ fn npm_repository() -> Result<common::Fixture, Box<dyn Error>> {
         "chore: start\n",
         1,
         &[
+            (
+                "conventions.toml",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"package.json\"\nformat = \"json\"\nkey = \"version\"\n",
+            ),
             ("package.json", package),
             ("package-lock.json", lock),
             ("npm-shrinkwrap.json", lock),
@@ -93,7 +101,6 @@ fn regex_repository(files: &[(&str, &str)]) -> Result<common::Fixture, Box<dyn E
 [[version.packages]]
 name = "api"
 path = "api"
-manifest = "none"
 
 [[version.packages.files]]
 path = "api/version.go"
@@ -104,10 +111,20 @@ regex = '''(?m)^const Version = "([0-9.]+)"$'''
     Ok(fixture)
 }
 
-/// A root package at `v1.0.0` with one `feat` after the tag and no version file.
+/// A root package at `v1.0.0` with one `feat` after the tag and no version target.
 fn tag_only_repository() -> Result<common::Fixture, Box<dyn Error>> {
     let mut fixture = common::Fixture::init()?;
-    fixture.commit_files("chore: start\n", 1, &[("src/lib.rs", "pub fn a() {}\n")])?;
+    fixture.commit_files(
+        "chore: start\n",
+        1,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+            ),
+            ("src/lib.rs", "pub fn a() {}\n"),
+        ],
+    )?;
     fixture.tag("v1.0.0", 1)?;
     fixture.commit_files(
         "feat: grow\n",
@@ -205,7 +222,7 @@ fn npm_workspace_member_updates_only_its_lock_entry() {
         .unwrap();
     fs::write(
         fixture.path().join("conventions.toml"),
-        "[[version.packages]]\nname = \"api\"\npath = \"crates/api\"\n",
+        "[[version.packages]]\nname = \"api\"\npath = \"crates/api\"\n\n[[version.packages.files]]\npath = \"crates/api/package.json\"\nformat = \"json\"\nkey = \"version\"\n",
     )
     .unwrap();
 
@@ -272,7 +289,6 @@ fn disagreeing_targets_fail_before_any_write() {
 [[version.packages]]
 name = "api"
 path = "api"
-manifest = "none"
 
 [[version.packages.files]]
 path = "api/pyproject.toml"
@@ -305,7 +321,7 @@ regex = '''(?m)^const Version = "([0-9.]+)"$'''
 }
 
 #[test]
-fn a_missing_manifest_target_exits_one() {
+fn a_missing_version_target_exits_one() {
     let mut fixture = common::Fixture::init().unwrap();
     fixture
         .commit_files(
@@ -324,7 +340,7 @@ fn a_missing_manifest_target_exits_one() {
         .unwrap();
     fs::write(
         fixture.path().join("conventions.toml"),
-        "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n",
+        "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.files]]\npath = \"api/Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
     )
     .unwrap();
 
@@ -366,38 +382,6 @@ fn a_regex_target_that_matches_twice_exits_one() {
 }
 
 #[test]
-fn an_inherited_cargo_version_exits_one() {
-    let mut fixture = common::Fixture::init().unwrap();
-    fixture
-        .commit_files(
-            "chore: start\n",
-            1,
-            &[
-                (
-                    "Cargo.toml",
-                    "[package]\nname = \"demo\"\nversion.workspace = true\n",
-                ),
-                ("src/lib.rs", "pub fn a() {}\n"),
-            ],
-        )
-        .unwrap();
-    fixture.tag("v1.0.0", 1).unwrap();
-    fixture
-        .commit_files(
-            "feat: grow\n",
-            2,
-            &[("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
-        )
-        .unwrap();
-
-    let output = run(fixture.path(), &[]).unwrap();
-
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    let diagnostics = stderr(&output);
-    assert!(diagnostics.contains("inherits"), "{diagnostics}");
-}
-
-#[test]
 fn write_version_false_leaves_versions_alone_and_still_completes() {
     let fixture = cargo_repository().unwrap();
     fs::write(
@@ -423,7 +407,123 @@ fn a_package_without_targets_releases_from_tags_alone() {
     let output = run(fixture.path(), &[]).unwrap();
 
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(!fixture.path().join("Cargo.toml").exists());
+    assert!(
+        read(&fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\"")
+    );
+    assert!(!fixture.path().join("CHANGELOG.md").exists());
+    assert!(!stderr(&output).contains("wrote"), "{}", stderr(&output));
+}
+
+fn json_target_repository(contents: &str, key: &str) -> Result<common::Fixture, Box<dyn Error>> {
+    let mut fixture = common::Fixture::init()?;
+    fixture.commit_files(
+        "chore: start\n",
+        1,
+        &[
+            ("api/src/lib.rs", "pub fn api() {}\n"),
+            ("api/versions.json", contents),
+        ],
+    )?;
+    fixture.tag("v1.0.0", 1)?;
+    fixture.commit_files(
+        "feat(api): grow\n",
+        2,
+        &[("api/src/lib.rs", "pub fn api() {}\npub fn grow() {}\n")],
+    )?;
+    fs::write(
+        fixture.path().join("conventions.toml"),
+        format!(
+            "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.files]]\npath = \"api/versions.json\"\nformat = \"json\"\nkey = '{key}'\n"
+        ),
+    )?;
+    Ok(fixture)
+}
+
+#[test]
+fn a_quoted_key_segment_addresses_the_intended_entry() {
+    let fixture = json_target_repository(
+        "{\n  \"packages\": {\n    \"\": {\n      \"version\": \"1.0.0\"\n    },\n    \"api\": {\n      \"version\": \"0.5.0\"\n    }\n  }\n}\n",
+        "packages[\"\"].version",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let versions = json(&fixture.path().join("api/versions.json")).unwrap();
+    assert_eq!(versions["packages"][""]["version"], "1.1.0");
+    assert_eq!(versions["packages"]["api"]["version"], "0.5.0");
+}
+
+#[test]
+fn a_virtual_workspace_without_targets_releases_from_tags_alone() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[
+                ("Cargo.toml", "[workspace]\nmembers = []\n"),
+                (
+                    "Cargo.lock",
+                    "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+                ),
+                ("src/lib.rs", "pub fn a() {}\n"),
+            ],
+        )
+        .unwrap();
+    fixture.tag("v1.0.0", 1).unwrap();
+    fixture
+        .commit_files(
+            "feat: grow\n",
+            2,
+            &[("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
+        )
+        .unwrap();
+    let manifest = read(&fixture.path().join("Cargo.toml")).unwrap();
+    let lock = read(&fixture.path().join("Cargo.lock")).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(read(&fixture.path().join("Cargo.toml")).unwrap(), manifest);
+    assert_eq!(read(&fixture.path().join("Cargo.lock")).unwrap(), lock);
+}
+
+#[test]
+fn a_wildcard_matching_one_entry_is_rewritten() {
+    let fixture = json_target_repository(
+        "{\n  \"packages\": {\n    \"only\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n",
+        "packages.*.version",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let versions = json(&fixture.path().join("api/versions.json")).unwrap();
+    assert_eq!(versions["packages"]["only"]["version"], "1.1.0");
+}
+
+#[test]
+fn a_wildcard_matching_several_entries_exits_one() {
+    let contents = "{\n  \"packages\": {\n    \"a\": {\n      \"version\": \"1.0.0\"\n    },\n    \"b\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
+    let fixture = json_target_repository(contents, "packages.*.version").unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("matches 2 entries for `packages.*.version`; expected 1"),
+        "{diagnostics}"
+    );
+    assert_eq!(
+        read(&fixture.path().join("api/versions.json")).unwrap(),
+        contents
+    );
 }
 
 #[test]
@@ -544,7 +644,7 @@ fn a_validation_failure_names_completed_and_remaining_steps() {
         .unwrap();
     fs::write(
         fixture.path().join("conventions.toml"),
-        "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n",
+        "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.files]]\npath = \"api/Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
     )
     .unwrap();
 
@@ -593,7 +693,6 @@ fn a_failed_changelog_write_keeps_the_version_write() {
 [[version.packages]]
 name = "api"
 path = "api"
-manifest = "none"
 changelog = "docs/CHANGELOG.md"
 
 [[version.packages.files]]
@@ -655,7 +754,6 @@ fn a_partially_written_release_resumes() {
 [[version.packages]]
 name = "api"
 path = "api"
-manifest = "none"
 
 [[version.packages.files]]
 path = "api/pyproject.toml"
@@ -694,7 +792,7 @@ fn release_repository() -> Result<common::Fixture, Box<dyn Error>> {
         &[
             (
                 "conventions.toml",
-                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
             ),
             (
                 "Cargo.toml",
@@ -1071,7 +1169,7 @@ fn first_release_repository() -> Result<common::Fixture, Box<dyn Error>> {
         &[
             (
                 "conventions.toml",
-                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
             ),
             (
                 "Cargo.toml",

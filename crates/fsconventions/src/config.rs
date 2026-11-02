@@ -200,7 +200,7 @@ pub struct Package {
     /// POSIX globs that exclude files from the package.
     #[serde(default)]
     pub exclude: Vec<String>,
-    /// Version targets beyond the manifest.
+    /// Version targets in declaration order.
     #[serde(default)]
     pub files: Vec<Target>,
     /// Lockfile rules, in declaration order.
@@ -313,6 +313,115 @@ pub struct Target {
     pub regex: Option<String>,
 }
 
+/// One segment of a dotted config key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySegment {
+    /// A literal name, written bare or as a quoted string.
+    Name(String),
+    /// `*`, matching exactly one entry.
+    Wildcard,
+}
+
+/// A dotted key: bare names, quoted names, and wildcards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Key {
+    text: String,
+    segments: Vec<KeySegment>,
+}
+
+impl Key {
+    /// Parses a key, returning `None` when a segment is malformed.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut segments = Vec::new();
+        let mut rest = text;
+        loop {
+            let (after, segment, bare) = key_element(rest)?;
+            segments.push(segment);
+            let after = if bare {
+                match after.strip_prefix("[\"") {
+                    Some(quoted) => {
+                        let (after, name) = quoted_segment(quoted)?;
+                        segments.push(KeySegment::Name(name));
+                        after
+                    }
+                    None => after,
+                }
+            } else {
+                after
+            };
+            if after.is_empty() {
+                return Some(Self {
+                    text: text.to_owned(),
+                    segments,
+                });
+            }
+            rest = after.strip_prefix('.')?;
+        }
+    }
+
+    /// Returns the key as it was written.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    /// Returns the parsed segments in order.
+    #[must_use]
+    pub fn segments(&self) -> &[KeySegment] {
+        &self.segments
+    }
+
+    /// Returns whether any segment is a wildcard.
+    #[must_use]
+    pub fn has_wildcard(&self) -> bool {
+        self.segments
+            .iter()
+            .any(|segment| matches!(segment, KeySegment::Wildcard))
+    }
+}
+
+fn key_element(text: &str) -> Option<(&str, KeySegment, bool)> {
+    if let Some(after) = text.strip_prefix('*') {
+        return Some((after, KeySegment::Wildcard, false));
+    }
+    if let Some(after) = text.strip_prefix("[\"") {
+        let (after, name) = quoted_segment(after)?;
+        return Some((after, KeySegment::Name(name), false));
+    }
+    let length = text
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        })
+        .unwrap_or(text.len());
+    if length == 0 {
+        return None;
+    }
+    let (bare, after) = text.split_at(length);
+    Some((after, KeySegment::Name(bare.to_owned()), true))
+}
+
+fn quoted_segment(text: &str) -> Option<(&str, String)> {
+    let mut name = String::new();
+    let mut characters = text.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '\\' => match characters.next() {
+                Some((_, '"')) => name.push('"'),
+                Some((_, '\\')) => name.push('\\'),
+                _ => return None,
+            },
+            '"' => {
+                let (_, after) = text.split_at(index);
+                let after = after.strip_prefix('"')?.strip_prefix(']')?;
+                return Some((after, name));
+            }
+            _ => name.push(character),
+        }
+    }
+    None
+}
+
 /// The supported version-target formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -360,7 +469,7 @@ pub struct ResolvedPackage {
     pub manifest: Manifest,
     /// Configured changelog path, repository-root-relative.
     pub changelog: Option<PathBuf>,
-    /// Extra version targets in declaration order.
+    /// Version targets in declaration order.
     pub files: Vec<Target>,
     /// Lockfile rules in declaration order.
     pub lockfiles: Vec<LockfileRule>,
@@ -780,7 +889,9 @@ fn check_dependents(package: &toml::Table, prefix: &str) -> Result<(), Error> {
         return Ok(());
     };
     let Some(dependents) = dependents.as_table() else {
-        return Err(config_error(format!("{prefix}.dependents: expected a table")));
+        return Err(config_error(format!(
+            "{prefix}.dependents: expected a table"
+        )));
     };
     let prefix = format!("{prefix}.dependents");
     reject_unknown(dependents, &DEPENDENT_KEYS, &prefix)?;
@@ -834,18 +945,24 @@ fn check_dependents(package: &toml::Table, prefix: &str) -> Result<(), Error> {
     }
     if let Some(rename_key) = dependents.get("rename-key") {
         let Some(rename_key) = rename_key.as_str() else {
-            return Err(config_error(format!("{prefix}.rename-key: must be a string")));
+            return Err(config_error(format!(
+                "{prefix}.rename-key: must be a string"
+            )));
         };
         check_key_without_wildcard(rename_key, &format!("{prefix}.rename-key"))?;
     }
     if let Some(workspace) = dependents.get("workspace") {
         let Some(workspace) = workspace.as_table() else {
-            return Err(config_error(format!("{prefix}.workspace: expected a table")));
+            return Err(config_error(format!(
+                "{prefix}.workspace: expected a table"
+            )));
         };
         reject_unknown(workspace, &WORKSPACE_KEYS, &format!("{prefix}.workspace"))?;
         for field in WORKSPACE_KEYS {
             let Some(value) = workspace.get(field) else {
-                return Err(config_error(format!("{prefix}.workspace.{field}: required")));
+                return Err(config_error(format!(
+                    "{prefix}.workspace.{field}: required"
+                )));
             };
             let Some(value) = value.as_str() else {
                 return Err(config_error(format!(
@@ -1064,68 +1181,14 @@ enum Wildcard {
 }
 
 fn valid_key(key: &str, wildcard: Wildcard) -> bool {
-    let mut rest = key;
-    loop {
-        let Some((after, is_wildcard)) = key_segment(rest) else {
-            return false;
-        };
-        if is_wildcard && matches!(wildcard, Wildcard::Forbidden) {
-            return false;
-        }
-        let trailing = after.is_empty();
-        if trailing && is_wildcard && matches!(wildcard, Wildcard::Inner) {
-            return false;
-        }
-        if trailing {
-            return true;
-        }
-        let Some(after) = after.strip_prefix('.') else {
-            return false;
-        };
-        rest = after;
+    let Some(parsed) = Key::parse(key) else {
+        return false;
+    };
+    match wildcard {
+        Wildcard::Forbidden => !parsed.has_wildcard(),
+        Wildcard::Anywhere => true,
+        Wildcard::Inner => !matches!(parsed.segments.last(), Some(KeySegment::Wildcard)),
     }
-}
-
-fn key_segment(text: &str) -> Option<(&str, bool)> {
-    if let Some(rest) = text.strip_prefix('*') {
-        return Some((rest, true));
-    }
-    if let Some(rest) = text.strip_prefix("[\"") {
-        return quoted_segment(rest).map(|rest| (rest, false));
-    }
-    let length = text
-        .find(|character: char| {
-            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
-        })
-        .unwrap_or(text.len());
-    if length == 0 {
-        return None;
-    }
-    let rest = text.get(length..)?;
-    rest.strip_prefix("[\"")
-        .map_or(Some((rest, false)), |quoted| {
-            quoted_segment(quoted).map(|rest| (rest, false))
-        })
-}
-
-fn quoted_segment(text: &str) -> Option<&str> {
-    let mut characters = text.char_indices();
-    while let Some((index, character)) = characters.next() {
-        match character {
-            '\\' => match characters.next() {
-                Some((_, '"' | '\\')) => {}
-                _ => return None,
-            },
-            '"' => {
-                let (_, after) = text.split_at(index);
-                return after
-                    .strip_prefix('"')
-                    .and_then(|rest| rest.strip_prefix(']'));
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn check_relative(path: &Path, label: &str) -> Result<(), Error> {
@@ -1760,11 +1823,10 @@ regex = "VERSION: &str = \"([0-9.]+)\""
             missing.contains("version.packages[0].dependents.manifest"),
             "{missing}"
         );
-        let extension = dependents_config(
-            "manifest = \"api/Cargo.yaml\"\nname-key = \"package.name\"\n",
-        )
-        .unwrap_err()
-        .to_string();
+        let extension =
+            dependents_config("manifest = \"api/Cargo.yaml\"\nname-key = \"package.name\"\n")
+                .unwrap_err()
+                .to_string();
         assert!(
             extension.contains("must end in `.toml` or `.json`"),
             "{extension}"

@@ -10,7 +10,7 @@ use gix::bstr::ByteSlice;
 use gix::refs::transaction::PreviousValue;
 
 use fschangelog::Repository;
-use fsconventions::{LoadedConfig, Manifest, ResolvedPackage, TargetFormat};
+use fsconventions::{Key, KeySegment, LoadedConfig, Manifest, ResolvedPackage, TargetFormat};
 use regex::Regex;
 use semver::Version;
 use toml_edit::{DocumentMut, Item, Table};
@@ -86,9 +86,8 @@ struct TargetFile {
     path: PathBuf,
     relative: PathBuf,
     format: TargetFormat,
-    key: Option<String>,
+    key: Option<Key>,
     regex: Option<String>,
-    ecosystem: Option<Ecosystem>,
 }
 
 struct Resolved {
@@ -234,14 +233,10 @@ fn validate(
             package.name
         )));
     };
-    let mut resolved = resolve(loaded, package)?;
+    let resolved = resolve(loaded, package)?;
     let mut values = Vec::with_capacity(resolved.targets.len());
     for target in &resolved.targets {
-        let value = read_target(target)?;
-        if target.ecosystem == Some(Ecosystem::Cargo) {
-            resolved.cargo_name = Some(cargo_package_name(target)?);
-        }
-        values.push(value);
+        values.push(read_target(target)?);
     }
     check_consistency(&resolved.targets, &values, plan, next)?;
     if loaded.config.version.write_version {
@@ -324,31 +319,26 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
     let root = loaded.root.as_path();
     let manifest = manifest_of(root, package)?;
 
-    let mut targets = Vec::new();
-    if let Some((path, ecosystem)) = &manifest {
-        targets.push(TargetFile {
-            relative: relative(root, path).to_path_buf(),
-            path: path.clone(),
-            format: match ecosystem {
-                Ecosystem::Cargo => TargetFormat::Toml,
-                Ecosystem::Npm => TargetFormat::Json,
-            },
-            key: Some(match ecosystem {
-                Ecosystem::Cargo => "package.version".to_owned(),
-                Ecosystem::Npm => "version".to_owned(),
-            }),
-            regex: None,
-            ecosystem: Some(*ecosystem),
-        });
-    }
+    let mut targets = Vec::with_capacity(package.files.len());
     for file in &package.files {
+        let key = file
+            .key
+            .as_deref()
+            .map(|text| {
+                Key::parse(text).ok_or_else(|| {
+                    Error::Config(format!(
+                        "`{}`: `{text}` is not a valid target key",
+                        file.path.display()
+                    ))
+                })
+            })
+            .transpose()?;
         targets.push(TargetFile {
             path: root.join(&file.path),
             relative: file.path.clone(),
             format: file.format,
-            key: file.key.clone(),
+            key,
             regex: file.regex.clone(),
-            ecosystem: None,
         });
     }
 
@@ -359,6 +349,10 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
     let cargo_manifest = manifest
         .as_ref()
         .is_some_and(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo);
+    let cargo_name = manifest
+        .as_ref()
+        .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo)
+        .and_then(|(path, _)| cargo_package_name(path, relative(root, path)).ok());
     let cargo_lock = manifest
         .as_ref()
         .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo)
@@ -379,7 +373,7 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
 
     Ok(Resolved {
         targets,
-        cargo_name: None,
+        cargo_name,
         cargo_manifest,
         cargo_lock,
         npm_locks,
@@ -423,38 +417,27 @@ fn read_target(target: &TargetFile) -> Result<Version, Error> {
     match target.format {
         TargetFormat::Toml => {
             let document = parse_toml(&text, &target.relative)?;
-            let key = target.key.as_deref().unwrap_or_default();
-            let item = lookup_toml(document.as_table(), key).ok_or_else(|| {
-                Error::Repository(format!(
-                    "`{}` has no key `{key}`",
-                    target.relative.display()
-                ))
-            })?;
-            if target.ecosystem == Some(Ecosystem::Cargo) && inherits_workspace(item) {
-                return Err(Error::Repository(format!(
-                    "`{}` inherits `package.version` from the workspace; declare an explicit version",
-                    target.relative.display()
-                )));
-            }
+            let key = target_key(target)?;
+            let item = resolve_toml(document.as_item(), target)?;
             let value = item.as_str().ok_or_else(|| {
                 Error::Repository(format!(
-                    "`{}`: `{key}` does not hold a string",
-                    target.relative.display()
+                    "`{}`: `{}` does not hold a string",
+                    target.relative.display(),
+                    key.as_str()
                 ))
             })?;
             parse_version(value, target)
         }
         TargetFormat::Json => {
             let document = parse_json(&text, &target.relative)?;
-            let key = target.key.as_deref().unwrap_or_default();
-            let value = lookup_json(&document, key)
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    Error::Repository(format!(
-                        "`{}`: `{key}` is missing or does not hold a string",
-                        target.relative.display()
-                    ))
-                })?;
+            let key = target_key(target)?;
+            let value = resolve_json(&document, target)?.as_str().ok_or_else(|| {
+                Error::Repository(format!(
+                    "`{}`: `{}` is missing or does not hold a string",
+                    target.relative.display(),
+                    key.as_str()
+                ))
+            })?;
             parse_version(value, target)
         }
         TargetFormat::Regex => {
@@ -465,18 +448,83 @@ fn read_target(target: &TargetFile) -> Result<Version, Error> {
     }
 }
 
-fn cargo_package_name(target: &TargetFile) -> Result<String, Error> {
-    let text = read_text(&target.path, &target.relative)?;
-    let document = parse_toml(&text, &target.relative)?;
+fn target_key(target: &TargetFile) -> Result<&Key, Error> {
+    target
+        .key
+        .as_ref()
+        .ok_or_else(|| Error::Repository(format!("`{}` has no key", target.relative.display())))
+}
+
+fn missing_key(target: &TargetFile, key: &Key) -> Error {
+    Error::Repository(format!(
+        "`{}` has no key `{}`",
+        target.relative.display(),
+        key.as_str()
+    ))
+}
+
+fn several_entries(target: &TargetFile, key: &Key, count: usize) -> Error {
+    Error::Repository(format!(
+        "`{}` matches {count} entries for `{}`; expected 1",
+        target.relative.display(),
+        key.as_str()
+    ))
+}
+
+fn cargo_package_name(path: &Path, relative: &Path) -> Result<String, Error> {
+    let text = read_text(path, relative)?;
+    let document = parse_toml(&text, relative)?;
     lookup_toml(document.as_table(), "package.name")
         .and_then(Item::as_str)
         .map(str::to_owned)
         .ok_or_else(|| {
-            Error::Repository(format!(
-                "`{}` has no `[package].name`",
-                target.relative.display()
-            ))
+            Error::Repository(format!("`{}` has no `[package].name`", relative.display()))
         })
+}
+
+fn resolve_toml<'a>(item: &'a Item, target: &TargetFile) -> Result<&'a Item, Error> {
+    let key = target_key(target)?;
+    let mut current = item;
+    for segment in key.segments() {
+        let table = current
+            .as_table_like()
+            .ok_or_else(|| missing_key(target, key))?;
+        current = match segment {
+            KeySegment::Name(name) => table.get(name),
+            KeySegment::Wildcard => {
+                if table.len() > 1 {
+                    return Err(several_entries(target, key, table.len()));
+                }
+                table.iter().next().map(|(_, item)| item)
+            }
+        }
+        .ok_or_else(|| missing_key(target, key))?;
+    }
+    Ok(current)
+}
+
+fn resolve_json<'a>(
+    value: &'a serde_json::Value,
+    target: &TargetFile,
+) -> Result<&'a serde_json::Value, Error> {
+    let key = target_key(target)?;
+    let mut current = value;
+    for segment in key.segments() {
+        let object = current
+            .as_object()
+            .ok_or_else(|| missing_key(target, key))?;
+        current = match segment {
+            KeySegment::Name(name) => object.get(name),
+            KeySegment::Wildcard => {
+                if object.len() > 1 {
+                    return Err(several_entries(target, key, object.len()));
+                }
+                object.values().next()
+            }
+        }
+        .ok_or_else(|| missing_key(target, key))?;
+    }
+    Ok(current)
 }
 
 fn check_consistency(
@@ -1336,13 +1384,7 @@ fn apply_edit(text: &str, target: &TargetFile, next: &Version) -> Result<String,
     match target.format {
         TargetFormat::Toml => {
             let mut document = parse_toml(text, &target.relative)?;
-            let key = target.key.as_deref().unwrap_or_default();
-            let item = lookup_toml_mut(document.as_table_mut(), key).ok_or_else(|| {
-                Error::Environment(format!(
-                    "`{}` lost its key `{key}`",
-                    target.relative.display()
-                ))
-            })?;
+            let item = resolve_toml_mut(document.as_item_mut(), target)?;
             let mut value = toml_edit::Value::from(next.to_string());
             if let Some(old) = item.as_value() {
                 *value.decor_mut() = old.decor().clone();
@@ -1352,11 +1394,7 @@ fn apply_edit(text: &str, target: &TargetFile, next: &Version) -> Result<String,
         }
         TargetFormat::Json => {
             let mut document = parse_json(text, &target.relative)?;
-            set_json(
-                &mut document,
-                target.key.as_deref().unwrap_or_default(),
-                next,
-            )?;
+            set_json(&mut document, next, target)?;
             let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
                 Error::Environment(format!(
                     "failed to serialize `{}`: {error}",
@@ -1494,20 +1532,25 @@ fn lookup_toml<'a>(table: &'a Table, key: &str) -> Option<&'a Item> {
     Some(item)
 }
 
-fn lookup_toml_mut<'a>(table: &'a mut Table, key: &str) -> Option<&'a mut Item> {
-    let mut segments = key.split('.');
-    let mut item = table.get_mut(segments.next()?)?;
-    for segment in segments {
-        item = item.as_table_like_mut()?.get_mut(segment)?;
+fn resolve_toml_mut<'a>(item: &'a mut Item, target: &TargetFile) -> Result<&'a mut Item, Error> {
+    let key = target_key(target)?;
+    let mut current = item;
+    for segment in key.segments() {
+        let table = current
+            .as_table_like_mut()
+            .ok_or_else(|| missing_key(target, key))?;
+        current = match segment {
+            KeySegment::Name(name) => table.get_mut(name),
+            KeySegment::Wildcard => {
+                if table.len() > 1 {
+                    return Err(several_entries(target, key, table.len()));
+                }
+                table.iter_mut().next().map(|(_, item)| item)
+            }
+        }
+        .ok_or_else(|| missing_key(target, key))?;
     }
-    Some(item)
-}
-
-pub(crate) fn inherits_workspace(item: &Item) -> bool {
-    item.as_table_like()
-        .and_then(|table| table.get("workspace"))
-        .and_then(Item::as_bool)
-        .is_some_and(|workspace| workspace)
+    Ok(current)
 }
 
 pub(crate) fn lookup_json<'a>(
@@ -1522,26 +1565,42 @@ pub(crate) fn lookup_json<'a>(
     Some(value)
 }
 
-fn set_json(value: &mut serde_json::Value, key: &str, next: &Version) -> Result<(), Error> {
-    let mut segments = key.split('.').peekable();
+fn set_json(
+    value: &mut serde_json::Value,
+    next: &Version,
+    target: &TargetFile,
+) -> Result<(), Error> {
+    let key = target_key(target)?;
+    let Some((last, parents)) = key.segments().split_last() else {
+        return Err(Error::Environment(format!("`{}` is empty", key.as_str())));
+    };
     let mut current = value;
-    while let Some(segment) = segments.next() {
-        let is_last = segments.peek().is_none();
-        let object = current
-            .as_object_mut()
-            .ok_or_else(|| Error::Environment(format!("`{key}` does not address a JSON object")))?;
-        if is_last {
-            object.insert(
-                segment.to_owned(),
-                serde_json::Value::String(next.to_string()),
-            );
-            return Ok(());
+    for segment in parents {
+        let object = current.as_object_mut().ok_or_else(|| {
+            Error::Environment(format!("`{}` does not address a JSON object", key.as_str()))
+        })?;
+        current = match segment {
+            KeySegment::Name(name) => object.get_mut(name),
+            KeySegment::Wildcard => {
+                if object.len() > 1 {
+                    return Err(several_entries(target, key, object.len()));
+                }
+                object.values_mut().next()
+            }
         }
-        current = object
-            .get_mut(segment)
-            .ok_or_else(|| Error::Environment(format!("`{key}` is missing")))?;
+        .ok_or_else(|| Error::Environment(format!("`{}` is missing", key.as_str())))?;
     }
-    Err(Error::Environment(format!("`{key}` is empty")))
+    let KeySegment::Name(name) = last else {
+        return Err(Error::Environment(format!(
+            "`{}` ends with a wildcard",
+            key.as_str()
+        )));
+    };
+    let object = current.as_object_mut().ok_or_else(|| {
+        Error::Environment(format!("`{}` does not address a JSON object", key.as_str()))
+    })?;
+    object.insert(name.clone(), serde_json::Value::String(next.to_string()));
+    Ok(())
 }
 
 fn compile_regex(target: &TargetFile) -> Result<Regex, Error> {
