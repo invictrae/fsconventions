@@ -39,7 +39,7 @@ const VERSION_KEYS: [&str; 8] = [
     "type-bumps",
     "packages",
 ];
-const PACKAGE_KEYS: [&str; 7] = [
+const PACKAGE_KEYS: [&str; 8] = [
     "name",
     "path",
     "manifest",
@@ -47,8 +47,10 @@ const PACKAGE_KEYS: [&str; 7] = [
     "include",
     "exclude",
     "files",
+    "lockfiles",
 ];
 const TARGET_KEYS: [&str; 4] = ["path", "format", "key", "regex"];
+const LOCKFILE_KEYS: [&str; 5] = ["path", "format", "key", "where", "absent"];
 
 /// House-style rules for `fscommit`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -191,6 +193,27 @@ pub struct Package {
     /// Version targets beyond the manifest.
     #[serde(default)]
     pub files: Vec<Target>,
+    /// Lockfile rules, in declaration order.
+    #[serde(default)]
+    pub lockfiles: Vec<LockfileRule>,
+}
+
+/// One declarative rule for rewriting a package's entry in a lockfile.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LockfileRule {
+    /// Repository-root-relative lockfile path.
+    pub path: PathBuf,
+    /// How the lockfile is parsed.
+    pub format: TargetFormat,
+    /// Dotted key of the field to set.
+    pub key: String,
+    /// Field values the selected object must hold.
+    #[serde(default)]
+    pub r#where: BTreeMap<String, String>,
+    /// Field names the selected object must not have.
+    #[serde(default)]
+    pub absent: Vec<String>,
 }
 
 /// Where a package's authoritative `Cargo.toml` or `package.json` lives.
@@ -284,6 +307,8 @@ pub struct ResolvedPackage {
     pub changelog: Option<PathBuf>,
     /// Extra version targets in declaration order.
     pub files: Vec<Target>,
+    /// Lockfile rules in declaration order.
+    pub lockfiles: Vec<LockfileRule>,
 }
 
 impl LoadedConfig {
@@ -307,6 +332,7 @@ impl LoadedConfig {
                 manifest: Manifest::Auto,
                 changelog: None,
                 files: Vec::new(),
+                lockfiles: Vec::new(),
             }]);
         }
         self.config
@@ -334,6 +360,7 @@ impl LoadedConfig {
                     manifest: package.manifest.clone(),
                     changelog: package.changelog.clone(),
                     files: package.files.clone(),
+                    lockfiles: package.lockfiles.clone(),
                 })
             })
             .collect()
@@ -676,13 +703,71 @@ fn check_packages(version: &toml::Table) -> Result<(), Error> {
         };
         let prefix = format!("version.packages[{index}]");
         reject_unknown(table, &PACKAGE_KEYS, &prefix)?;
-        let Some(files) = table.get("files").and_then(toml::Value::as_array) else {
+        if let Some(files) = table.get("files").and_then(toml::Value::as_array) {
+            for (file_index, file) in files.iter().enumerate() {
+                if let Some(file) = file.as_table() {
+                    reject_unknown(file, &TARGET_KEYS, &format!("{prefix}.files[{file_index}]"))?;
+                }
+            }
+        }
+        check_lockfiles(table, &prefix)?;
+    }
+    Ok(())
+}
+
+fn check_lockfiles(package: &toml::Table, prefix: &str) -> Result<(), Error> {
+    let Some(lockfiles) = package.get("lockfiles").and_then(toml::Value::as_array) else {
+        return Ok(());
+    };
+    for (index, lockfile) in lockfiles.iter().enumerate() {
+        let Some(lockfile) = lockfile.as_table() else {
             continue;
         };
-        for (file_index, file) in files.iter().enumerate() {
-            if let Some(file) = file.as_table() {
-                reject_unknown(file, &TARGET_KEYS, &format!("{prefix}.files[{file_index}]"))?;
+        let prefix = format!("{prefix}.lockfiles[{index}]");
+        reject_unknown(lockfile, &LOCKFILE_KEYS, &prefix)?;
+        if !matches!(
+            lockfile.get("format").and_then(toml::Value::as_str),
+            Some("toml" | "json")
+        ) {
+            return Err(config_error(format!(
+                "{prefix}.format: must be `toml` or `json`"
+            )));
+        }
+        let Some(path) = lockfile.get("path").and_then(toml::Value::as_str) else {
+            return Err(config_error(format!("{prefix}.path: required")));
+        };
+        if path.is_empty() {
+            return Err(config_error(format!(
+                "{prefix}.path: must be a relative path inside the repository"
+            )));
+        }
+        check_relative(Path::new(path), &format!("{prefix}.path"))?;
+        let Some(key) = lockfile.get("key").and_then(toml::Value::as_str) else {
+            return Err(config_error(format!("{prefix}.key: required")));
+        };
+        check_key(key, &format!("{prefix}.key"))?;
+        if let Some(where_table) = lockfile.get("where") {
+            let Some(where_table) = where_table.as_table() else {
+                return Err(config_error(format!(
+                    "{prefix}.where: must be a table of strings"
+                )));
+            };
+            for (field, value) in where_table {
+                if !value.is_str() {
+                    return Err(config_error(format!(
+                        "{prefix}.where.{field}: must be a string"
+                    )));
+                }
             }
+        }
+        if let Some(absent) = lockfile.get("absent")
+            && !absent
+                .as_array()
+                .is_some_and(|values| values.iter().all(toml::Value::is_str))
+        {
+            return Err(config_error(format!(
+                "{prefix}.absent: must be a list of strings"
+            )));
         }
     }
     Ok(())
@@ -798,19 +883,70 @@ const fn format_name(format: TargetFormat) -> &'static str {
 }
 
 fn check_key(key: &str, label: &str) -> Result<(), Error> {
-    let valid = !key.is_empty()
-        && key.split('.').all(|segment| {
-            !segment.is_empty()
-                && segment.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
-                })
-        });
-    if !valid {
+    if !valid_key(key) {
         return Err(config_error(format!(
-            "{label}: `{key}` must be dotted bare segments matching `[A-Za-z0-9_-]+`"
+            "{label}: `{key}` must be dotted segments of bare names, quoted strings, or `*`"
         )));
     }
     Ok(())
+}
+
+fn valid_key(key: &str) -> bool {
+    let mut rest = key;
+    loop {
+        let Some((after, wildcard)) = key_segment(rest) else {
+            return false;
+        };
+        if after.is_empty() {
+            return !wildcard;
+        }
+        let Some(after) = after.strip_prefix('.') else {
+            return false;
+        };
+        rest = after;
+    }
+}
+
+fn key_segment(text: &str) -> Option<(&str, bool)> {
+    if let Some(rest) = text.strip_prefix('*') {
+        return Some((rest, true));
+    }
+    if let Some(rest) = text.strip_prefix("[\"") {
+        return quoted_segment(rest).map(|rest| (rest, false));
+    }
+    let length = text
+        .find(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+        })
+        .unwrap_or(text.len());
+    if length == 0 {
+        return None;
+    }
+    let rest = text.get(length..)?;
+    rest.strip_prefix("[\"")
+        .map_or(Some((rest, false)), |quoted| {
+            quoted_segment(quoted).map(|rest| (rest, false))
+        })
+}
+
+fn quoted_segment(text: &str) -> Option<&str> {
+    let mut characters = text.char_indices();
+    while let Some((index, character)) = characters.next() {
+        match character {
+            '\\' => match characters.next() {
+                Some((_, '"' | '\\')) => {}
+                _ => return None,
+            },
+            '"' => {
+                let (_, after) = text.split_at(index);
+                return after
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.strip_prefix(']'));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn check_relative(path: &Path, label: &str) -> Result<(), Error> {
@@ -1190,6 +1326,12 @@ regex = "VERSION: &str = \"([0-9.]+)\""
         ))
     }
 
+    fn target_key(key: &str) -> Result<Config, Error> {
+        target_config(&format!(
+            "path = \"api/version.toml\"\nformat = \"toml\"\nkey = '{key}'\n"
+        ))
+    }
+
     #[test]
     fn targets_require_the_field_matching_their_format() {
         let missing_key = target_config("path = \"api/version.toml\"\nformat = \"toml\"\n")
@@ -1229,23 +1371,135 @@ regex = "VERSION: &str = \"([0-9.]+)\""
         );
     }
 
+    fn lockfile_config(lines: &str) -> Result<Config, Error> {
+        parse(&format!(
+            "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.lockfiles]]\n{lines}"
+        ))
+    }
+
     #[test]
-    fn dotted_keys_must_be_bare_segments() {
-        for key in ["", "a..b", "a.b c", "packages[0].version"] {
-            let error = target_config(&format!(
-                "path = \"api/pyproject.toml\"\nformat = \"toml\"\nkey = \"{key}\"\n"
+    fn a_lockfile_rule_parses() {
+        let config = lockfile_config(
+            "path = \"Cargo.lock\"\nformat = \"toml\"\nkey = \"package.*.version\"\nwhere = { name = \"{package}\" }\nabsent = [\"source\"]\n",
+        )
+        .unwrap();
+        let rule = &config.version.packages[0].lockfiles[0];
+        assert_eq!(rule.path, Path::new("Cargo.lock"));
+        assert_eq!(rule.format, TargetFormat::Toml);
+        assert_eq!(rule.key, "package.*.version");
+        assert_eq!(
+            rule.r#where.get("name").map(String::as_str),
+            Some("{package}")
+        );
+        assert_eq!(rule.absent, ["source"]);
+    }
+
+    #[test]
+    fn lockfile_formats_are_toml_or_json() {
+        for format in ["regex", "yaml"] {
+            let error = lockfile_config(&format!(
+                "path = \"Cargo.lock\"\nformat = \"{format}\"\nkey = \"version\"\n"
             ))
             .unwrap_err()
             .to_string();
+            assert!(
+                error.contains("version.packages[0].lockfiles[0].format"),
+                "{error}"
+            );
+            assert!(error.contains("must be `toml` or `json`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn lockfile_paths_must_be_relative() {
+        for path in ["", "/Cargo.lock", "../Cargo.lock"] {
+            let error = lockfile_config(&format!(
+                "path = \"{path}\"\nformat = \"toml\"\nkey = \"version\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("version.packages[0].lockfiles[0].path"),
+                "{error}"
+            );
+        }
+        let missing = lockfile_config("format = \"toml\"\nkey = \"version\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("version.packages[0].lockfiles[0].path"),
+            "{missing}"
+        );
+    }
+
+    #[test]
+    fn lockfile_predicates_are_typed() {
+        let where_value = lockfile_config(
+            "path = \"Cargo.lock\"\nformat = \"toml\"\nkey = \"version\"\nwhere = { name = 1 }\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            where_value.contains("version.packages[0].lockfiles[0].where.name"),
+            "{where_value}"
+        );
+        assert!(where_value.contains("must be a string"), "{where_value}");
+
+        let absent = lockfile_config(
+            "path = \"Cargo.lock\"\nformat = \"toml\"\nkey = \"version\"\nabsent = \"source\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            absent.contains("version.packages[0].lockfiles[0].absent"),
+            "{absent}"
+        );
+        assert!(absent.contains("must be a list of strings"), "{absent}");
+    }
+
+    #[test]
+    fn quoted_and_wildcard_key_segments_parse() {
+        for key in [
+            "version",
+            "project.version",
+            "package.*.version",
+            "packages[\"\"].version",
+            "packages[\"packages/foo\"].version",
+            "packages[\"a.b\"].version",
+            "[\"a\"].b",
+        ] {
+            lockfile_config(&format!(
+                "path = \"Cargo.lock\"\nformat = \"toml\"\nkey = '{key}'\n"
+            ))
+            .unwrap_or_else(|error| panic!("lockfile key `{key}`: {error}"));
+            target_key(key).unwrap_or_else(|error| panic!("target key `{key}`: {error}"));
+        }
+        target_key(r#"a["b\"c"].d"#).unwrap();
+        target_key(r#"a["b\\c"].d"#).unwrap();
+    }
+
+    #[test]
+    fn invalid_keys_are_rejected() {
+        for key in [
+            "",
+            "a..b",
+            "a.b c",
+            "packages[0].version",
+            "a.\"b\"",
+            "[\"a]",
+            "a.*.",
+            "a*",
+            "*",
+            "package.*",
+            r#"a["b\q"].d"#,
+        ] {
+            let error = target_key(key).unwrap_err().to_string();
             assert!(
                 error.contains("version.packages[0].files[0].key"),
                 "{error}"
             );
         }
-        target_config(
-            "path = \"api/pyproject.toml\"\nformat = \"toml\"\nkey = \"project.version\"\n",
-        )
-        .unwrap();
+        target_key("project.version").unwrap();
     }
 
     #[test]
@@ -1376,6 +1630,39 @@ path = "crates/web"
         assert_eq!(packages[0].path, Path::new("crates/api"));
         assert_eq!(packages[0].directory, root.join("crates/api"));
         assert_eq!(packages[1].directory, root.join("crates/web"));
+    }
+
+    #[test]
+    fn resolved_packages_carry_lockfile_rules_in_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("crates/api")).unwrap();
+        fs::write(
+            root.join("conventions.toml"),
+            r#"
+[[version.packages]]
+name = "api"
+path = "crates/api"
+
+[[version.packages.lockfiles]]
+path = "Cargo.lock"
+format = "toml"
+key = "package.*.version"
+
+[[version.packages.lockfiles]]
+path = "package-lock.json"
+format = "json"
+key = "packages[\"{path}\"].version"
+"#,
+        )
+        .unwrap();
+
+        let packages = load(root, None).unwrap().packages().unwrap();
+        let lockfiles = &packages[0].lockfiles;
+        assert_eq!(lockfiles.len(), 2);
+        assert_eq!(lockfiles[0].path, Path::new("Cargo.lock"));
+        assert_eq!(lockfiles[1].path, Path::new("package-lock.json"));
     }
 
     #[test]

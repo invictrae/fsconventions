@@ -162,6 +162,27 @@ fn an_unknown_package_exits_two() {
 }
 
 #[test]
+fn an_invalid_lockfile_rule_exits_two() {
+    let mut fixture = common::Fixture::init().unwrap();
+    fixture
+        .commit_files("feat: start\n", 1, &[("api/src/lib.rs", "a\n")])
+        .unwrap();
+    fs::write(
+        fixture.path().join("conventions.toml"),
+        "[[version.packages]]\nname = \"api\"\npath = \"api\"\n\n[[version.packages.lockfiles]]\npath = \"Cargo.lock\"\nformat = \"regex\"\nkey = \"version\"\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        stderr(&output).contains("version.packages[0].lockfiles[0].format"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn an_ignored_file_does_not_make_the_tree_dirty() {
     let mut fixture = common::Fixture::init().unwrap();
     fixture

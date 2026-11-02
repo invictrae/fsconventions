@@ -88,6 +88,7 @@ fn package(fixture: &common::Fixture, name: &str) -> ResolvedPackage {
         manifest: fsconventions::Manifest::Auto,
         changelog: None,
         files: Vec::new(),
+        lockfiles: Vec::new(),
     }
 }
 
@@ -99,6 +100,7 @@ fn root_package(fixture: &common::Fixture) -> ResolvedPackage {
         manifest: fsconventions::Manifest::Auto,
         changelog: None,
         files: Vec::new(),
+        lockfiles: Vec::new(),
     }
 }
 
