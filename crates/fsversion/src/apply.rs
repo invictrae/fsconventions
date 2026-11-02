@@ -1510,7 +1510,10 @@ pub(crate) fn inherits_workspace(item: &Item) -> bool {
         .is_some_and(|workspace| workspace)
 }
 
-fn lookup_json<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+pub(crate) fn lookup_json<'a>(
+    value: &'a serde_json::Value,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
     let mut segments = key.split('.');
     let mut value = value.as_object()?.get(segments.next()?)?;
     for segment in segments {
