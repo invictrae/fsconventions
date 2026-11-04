@@ -33,7 +33,7 @@ fn cargo_repository() -> Result<common::Fixture, Box<dyn Error>> {
         &[
             (
                 "conventions.toml",
-                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n\n[[version.packages.lockfiles]]\npath = \"Cargo.lock\"\nformat = \"toml\"\nkey = \"package.*.version\"\nwhere = { name = \"{package}\" }\nabsent = [\"source\"]\n",
             ),
             (
                 "Cargo.toml",
@@ -67,7 +67,7 @@ fn npm_repository() -> Result<common::Fixture, Box<dyn Error>> {
         &[
             (
                 "conventions.toml",
-                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"package.json\"\nformat = \"json\"\nkey = \"version\"\n",
+                "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"package.json\"\nformat = \"json\"\nkey = \"version\"\n\n[[version.packages.lockfiles]]\npath = \"package-lock.json\"\nformat = \"json\"\nkey = \"version\"\n\n[[version.packages.lockfiles]]\npath = \"package-lock.json\"\nformat = \"json\"\nkey = \"packages[\\\"{path}\\\"].version\"\n\n[[version.packages.lockfiles]]\npath = \"npm-shrinkwrap.json\"\nformat = \"json\"\nkey = \"version\"\n\n[[version.packages.lockfiles]]\npath = \"npm-shrinkwrap.json\"\nformat = \"json\"\nkey = \"packages[\\\"{path}\\\"].version\"\n",
             ),
             ("package.json", package),
             ("package-lock.json", lock),
@@ -222,7 +222,7 @@ fn npm_workspace_member_updates_only_its_lock_entry() {
         .unwrap();
     fs::write(
         fixture.path().join("conventions.toml"),
-        "[[version.packages]]\nname = \"api\"\npath = \"crates/api\"\n\n[[version.packages.files]]\npath = \"crates/api/package.json\"\nformat = \"json\"\nkey = \"version\"\n",
+        "[[version.packages]]\nname = \"api\"\npath = \"crates/api\"\n\n[[version.packages.files]]\npath = \"crates/api/package.json\"\nformat = \"json\"\nkey = \"version\"\n\n[[version.packages.lockfiles]]\npath = \"package-lock.json\"\nformat = \"json\"\nkey = \"packages[\\\"{path}\\\"].version\"\n\n[[version.packages.lockfiles]]\npath = \"npm-shrinkwrap.json\"\nformat = \"json\"\nkey = \"packages[\\\"{path}\\\"].version\"\n",
     )
     .unwrap();
 
@@ -240,6 +240,190 @@ fn npm_workspace_member_updates_only_its_lock_entry() {
         assert_eq!(lock["packages"][""]["version"], "0.0.0", "{name}");
         assert_eq!(lock["packages"]["crates/web"]["version"], "0.2.0", "{name}");
     }
+}
+
+/// A root package at `v1.0.0` with one `feat` after the tag and the given config and files.
+fn lockfile_repository(
+    conventions: &str,
+    files: &[(&str, &str)],
+) -> Result<common::Fixture, Box<dyn Error>> {
+    let mut fixture = common::Fixture::init()?;
+    let mut tree: Vec<(&str, &str)> = vec![("src/lib.rs", "pub fn a() {}\n")];
+    tree.extend_from_slice(files);
+    fixture.commit_files("chore: start\n", 1, &tree)?;
+    fixture.tag("v1.0.0", 1)?;
+    fixture.commit_files(
+        "feat: grow\n",
+        2,
+        &[("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
+    )?;
+    fs::write(fixture.path().join("conventions.toml"), conventions)?;
+    Ok(fixture)
+}
+
+const CARGO_LOCK_RULE: &str = "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.lockfiles]]\npath = \"Cargo.lock\"\nformat = \"toml\"\nkey = \"package.*.version\"\nwhere = { name = \"{package}\" }\nabsent = [\"source\"]\n";
+
+#[test]
+fn a_cargo_lock_rule_updates_only_the_matching_entry() {
+    let lock = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"demo\"\nversion = \"0.9.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"other\"\nversion = \"2.0.0\"\n";
+    let fixture = lockfile_repository(CARGO_LOCK_RULE, &[("Cargo.lock", lock)]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let updated = read(&fixture.path().join("Cargo.lock")).unwrap();
+    assert!(
+        updated.contains("name = \"demo\"\nversion = \"1.1.0\""),
+        "{updated}"
+    );
+    assert!(
+        updated.contains("name = \"demo\"\nversion = \"0.9.0\"\nsource ="),
+        "{updated}"
+    );
+    assert!(
+        updated.contains("name = \"other\"\nversion = \"2.0.0\""),
+        "{updated}"
+    );
+}
+
+#[test]
+fn a_shared_lockfile_is_written_once() {
+    let lock = "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": {\n      \"name\": \"demo\",\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n";
+    let conventions = "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.lockfiles]]\npath = \"package-lock.json\"\nformat = \"json\"\nkey = \"version\"\n\n[[version.packages.lockfiles]]\npath = \"package-lock.json\"\nformat = \"json\"\nkey = \"packages[\\\"{path}\\\"].version\"\n";
+    let fixture = lockfile_repository(conventions, &[("package-lock.json", lock)]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    let updated = json(&fixture.path().join("package-lock.json")).unwrap();
+    assert_eq!(updated["version"], "1.1.0");
+    assert_eq!(updated["packages"][""]["version"], "1.1.0");
+    let diagnostics = stderr(&output);
+    assert_eq!(
+        diagnostics.matches("wrote package-lock.json").count(),
+        1,
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn a_missing_lockfile_exits_one() {
+    let fixture = lockfile_repository(CARGO_LOCK_RULE, &[]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("lockfile `Cargo.lock` does not exist"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn an_unparsable_lockfile_exits_one() {
+    let fixture =
+        lockfile_repository(CARGO_LOCK_RULE, &[("Cargo.lock", "not = [valid\n")]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("`Cargo.lock` is not valid TOML"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn an_unparsable_json_lockfile_exits_one() {
+    let conventions = "[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.lockfiles]]\npath = \"package-lock.json\"\nformat = \"json\"\nkey = \"version\"\n";
+    let fixture =
+        lockfile_repository(conventions, &[("package-lock.json", "{ not json\n")]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("`package-lock.json` is not valid JSON"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_lockfile_rule_with_no_match_exits_one() {
+    let lock = "version = 4\n\n[[package]]\nname = \"other\"\nversion = \"1.0.0\"\n";
+    let fixture = lockfile_repository(CARGO_LOCK_RULE, &[("Cargo.lock", lock)]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("lockfile `Cargo.lock` has no entry matching `package.*.version`"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_lockfile_rule_matching_several_entries_exits_one() {
+    let lock = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"demo\"\nversion = \"0.9.0\"\n";
+    let fixture = lockfile_repository(CARGO_LOCK_RULE, &[("Cargo.lock", lock)]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "lockfile `Cargo.lock` matches 2 entries for `package.*.version`; expected 1"
+        ),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn write_version_false_writes_neither_targets_nor_lockfiles() {
+    let lock = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+    let conventions = "[version]\nwrite-version = false\n\n[[version.packages]]\nname = \"demo\"\npath = \"\"\n\n[[version.packages.files]]\npath = \"Cargo.toml\"\nformat = \"toml\"\nkey = \"package.version\"\n\n[[version.packages.lockfiles]]\npath = \"Cargo.lock\"\nformat = \"toml\"\nkey = \"package.*.version\"\nwhere = { name = \"{package}\" }\n";
+    let fixture = lockfile_repository(
+        conventions,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n",
+            ),
+            ("Cargo.lock", lock),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        read(&fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\"")
+    );
+    assert_eq!(read(&fixture.path().join("Cargo.lock")).unwrap(), lock);
+    assert!(!stderr(&output).contains("wrote"), "{}", stderr(&output));
+}
+
+#[test]
+fn a_tags_only_package_with_a_lockfile_rule_updates_the_lockfile() {
+    let lock = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n";
+    let fixture = lockfile_repository(CARGO_LOCK_RULE, &[("Cargo.lock", lock)]).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        read(&fixture.path().join("Cargo.lock"))
+            .unwrap()
+            .contains("name = \"demo\"\nversion = \"1.1.0\"")
+    );
 }
 
 #[test]

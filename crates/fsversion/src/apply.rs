@@ -1,7 +1,6 @@
 //! Applies the version and changelog steps of the release transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -10,10 +9,10 @@ use gix::bstr::ByteSlice;
 use gix::refs::transaction::PreviousValue;
 
 use fschangelog::Repository;
-use fsconventions::{Key, KeySegment, LoadedConfig, Manifest, ResolvedPackage, TargetFormat};
+use fsconventions::{Key, KeySegment, LoadedConfig, ResolvedPackage, TargetFormat};
 use regex::Regex;
 use semver::Version;
-use toml_edit::{DocumentMut, Item, Table};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 use crate::Error;
 use crate::plan::{Plan, Step};
@@ -75,12 +74,6 @@ and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Ecosystem {
-    Cargo,
-    Npm,
-}
-
 #[derive(Debug, Clone)]
 struct TargetFile {
     path: PathBuf,
@@ -90,14 +83,22 @@ struct TargetFile {
     regex: Option<String>,
 }
 
+const PACKAGE_PLACEHOLDER: &str = "{package}";
+const PATH_PLACEHOLDER: &str = "{path}";
+
+#[derive(Debug)]
+struct LockfileTarget {
+    path: PathBuf,
+    relative: PathBuf,
+    format: TargetFormat,
+    key: Key,
+    r#where: BTreeMap<String, String>,
+    absent: Vec<String>,
+}
+
 struct Resolved {
     targets: Vec<TargetFile>,
-    cargo_name: Option<String>,
-    cargo_manifest: bool,
-    cargo_lock: Option<PathBuf>,
-    npm_locks: Vec<PathBuf>,
-    npm_lock_dir: Option<PathBuf>,
-    manifest_dir: Option<PathBuf>,
+    lockfiles: Vec<LockfileTarget>,
 }
 
 struct ChangelogPlan {
@@ -240,17 +241,15 @@ fn validate(
     }
     check_consistency(&resolved.targets, &values, plan, next)?;
     if loaded.config.version.write_version {
-        if let Some(lock) = &resolved.cargo_lock {
-            parse_toml(
-                &read_text(lock, relative(loaded.root.as_path(), lock))?,
-                relative(loaded.root.as_path(), lock),
-            )?;
-        }
-        for lock in &resolved.npm_locks {
-            parse_json(
-                &read_text(lock, relative(loaded.root.as_path(), lock))?,
-                relative(loaded.root.as_path(), lock),
-            )?;
+        for (path, rules) in group_by_path(&resolved.lockfiles, |rule| &rule.path) {
+            let Some(first) = rules.first() else {
+                continue;
+            };
+            let relative = first.relative.clone();
+            let mut text = read_lockfile(&path, &relative)?;
+            for rule in rules {
+                text = apply_lockfile_edit(&text, rule, next)?;
+            }
         }
     }
     if plan.steps.contains(&Step::Tag) {
@@ -292,32 +291,8 @@ fn validate(
     })
 }
 
-pub(crate) fn manifest_of(
-    root: &Path,
-    package: &ResolvedPackage,
-) -> Result<Option<(PathBuf, Ecosystem)>, Error> {
-    Ok(match &package.manifest {
-        Manifest::Disabled => None,
-        Manifest::Path(path) => {
-            let absolute = root.join(path);
-            let ecosystem = ecosystem_for(&absolute)?;
-            Some((absolute, ecosystem))
-        }
-        Manifest::Auto => {
-            let cargo = package.directory.join("Cargo.toml");
-            if cargo.is_file() {
-                Some((cargo, Ecosystem::Cargo))
-            } else {
-                let npm = package.directory.join("package.json");
-                npm.is_file().then_some((npm, Ecosystem::Npm))
-            }
-        }
-    })
-}
-
 fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved, Error> {
     let root = loaded.root.as_path();
-    let manifest = manifest_of(root, package)?;
 
     let mut targets = Vec::with_capacity(package.files.len());
     for file in &package.files {
@@ -342,74 +317,52 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
         });
     }
 
-    let manifest_dir = manifest
-        .as_ref()
-        .and_then(|(path, _)| path.parent())
-        .map(Path::to_path_buf);
-    let cargo_manifest = manifest
-        .as_ref()
-        .is_some_and(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo);
-    let cargo_name = manifest
-        .as_ref()
-        .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo)
-        .and_then(|(path, _)| cargo_package_name(path, relative(root, path)).ok());
-    let cargo_lock = manifest
-        .as_ref()
-        .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Cargo)
-        .and_then(|(path, _)| path.parent())
-        .and_then(|directory| find_cargo_lock(root, directory));
-    let npm_lock_dir = manifest
-        .as_ref()
-        .filter(|(_, ecosystem)| *ecosystem == Ecosystem::Npm)
-        .and_then(|(path, _)| path.parent())
-        .and_then(|directory| find_npm_lock_dir(root, directory));
-    let npm_locks = npm_lock_dir.as_ref().map_or_else(Vec::new, |directory| {
-        ["package-lock.json", "npm-shrinkwrap.json"]
+    let mut lockfiles = Vec::with_capacity(package.lockfiles.len());
+    for rule in &package.lockfiles {
+        let relative = rule.path.clone();
+        let directory = relative.parent().unwrap_or_else(|| Path::new(""));
+        let package_path = package.path.strip_prefix(directory).map_err(|_| {
+            Error::Config(format!(
+                "`{}`: package path `{}` is not inside the lockfile directory `{}`",
+                relative.display(),
+                package.path.display(),
+                directory.display()
+            ))
+        })?;
+        let path_text = slash(package_path);
+        let key_text = rule
+            .key
+            .replace(PACKAGE_PLACEHOLDER, &package.name)
+            .replace(PATH_PLACEHOLDER, &path_text);
+        let key = Key::parse(&key_text).ok_or_else(|| {
+            Error::Config(format!(
+                "`{}`: `{key_text}` is not a valid lockfile key",
+                relative.display()
+            ))
+        })?;
+        let r#where = rule
+            .r#where
             .iter()
-            .map(|name| directory.join(name))
-            .filter(|path| path.is_file())
-            .collect()
-    });
-
-    Ok(Resolved {
-        targets,
-        cargo_name,
-        cargo_manifest,
-        cargo_lock,
-        npm_locks,
-        npm_lock_dir,
-        manifest_dir,
-    })
-}
-
-fn ecosystem_for(path: &Path) -> Result<Ecosystem, Error> {
-    match path.file_name().and_then(OsStr::to_str) {
-        Some("Cargo.toml") => Ok(Ecosystem::Cargo),
-        Some("package.json") => Ok(Ecosystem::Npm),
-        _ => Err(Error::Config(format!(
-            "manifest `{}` must be `Cargo.toml` or `package.json`",
-            path.display()
-        ))),
+            .map(|(field, value)| {
+                (
+                    field.clone(),
+                    value
+                        .replace(PACKAGE_PLACEHOLDER, &package.name)
+                        .replace(PATH_PLACEHOLDER, &path_text),
+                )
+            })
+            .collect();
+        lockfiles.push(LockfileTarget {
+            path: root.join(&relative),
+            relative,
+            format: rule.format,
+            key,
+            r#where,
+            absent: rule.absent.clone(),
+        });
     }
-}
 
-fn find_cargo_lock(root: &Path, directory: &Path) -> Option<PathBuf> {
-    directory
-        .ancestors()
-        .take_while(|ancestor| ancestor.starts_with(root))
-        .map(|ancestor| ancestor.join("Cargo.lock"))
-        .find(|candidate| candidate.is_file())
-}
-
-fn find_npm_lock_dir(root: &Path, directory: &Path) -> Option<PathBuf> {
-    directory
-        .ancestors()
-        .take_while(|ancestor| ancestor.starts_with(root))
-        .find(|ancestor| {
-            ancestor.join("package-lock.json").is_file()
-                || ancestor.join("npm-shrinkwrap.json").is_file()
-        })
-        .map(Path::to_path_buf)
+    Ok(Resolved { targets, lockfiles })
 }
 
 fn read_target(target: &TargetFile) -> Result<Version, Error> {
@@ -469,17 +422,6 @@ fn several_entries(target: &TargetFile, key: &Key, count: usize) -> Error {
         target.relative.display(),
         key.as_str()
     ))
-}
-
-fn cargo_package_name(path: &Path, relative: &Path) -> Result<String, Error> {
-    let text = read_text(path, relative)?;
-    let document = parse_toml(&text, relative)?;
-    lookup_toml(document.as_table(), "package.name")
-        .and_then(Item::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            Error::Repository(format!("`{}` has no `[package].name`", relative.display()))
-        })
 }
 
 fn resolve_toml<'a>(item: &'a Item, target: &TargetFile) -> Result<&'a Item, Error> {
@@ -738,11 +680,8 @@ fn owned_paths(
         .map(|target| slash(&target.relative))
         .collect();
     if loaded.config.version.write_version {
-        if let Some(lock) = &resolved.cargo_lock {
-            owned.insert(slash(relative(loaded.root.as_path(), lock)));
-        }
-        for lock in &resolved.npm_locks {
-            owned.insert(slash(relative(loaded.root.as_path(), lock)));
+        for rule in &resolved.lockfiles {
+            owned.insert(slash(&rule.relative));
         }
     }
     owned.insert(slash(&changelog_path(package)));
@@ -825,12 +764,7 @@ fn staged_paths(
                 .iter()
                 .map(|target| target.relative.clone()),
         );
-        if let Some(lock) = &resolved.cargo_lock {
-            paths.push(relative(loaded.root.as_path(), lock).to_path_buf());
-        }
-        for lock in &resolved.npm_locks {
-            paths.push(relative(loaded.root.as_path(), lock).to_path_buf());
-        }
+        paths.extend(resolved.lockfiles.iter().map(|rule| rule.relative.clone()));
     }
     if let Some(changelog) = changelog {
         paths.push(changelog.relative.clone());
@@ -1050,11 +984,11 @@ fn run_version(
         return Ok(());
     }
     let next = next_version(context.plan)?;
-    for (path, targets) in group_targets(&resolved.targets) {
-        let relative = targets.first().map_or_else(
-            || relative(context.root, &path).to_path_buf(),
-            |t| t.relative.clone(),
-        );
+    for (path, targets) in group_by_path(&resolved.targets, |target| &target.path) {
+        let Some(first) = targets.first() else {
+            continue;
+        };
+        let relative = first.relative.clone();
         let original = read_text(&path, &relative)?;
         let mut updated = original.clone();
         for target in targets {
@@ -1063,9 +997,6 @@ fn run_version(
         write_changed(&path, &relative, &original, &updated, context, report)?;
     }
     write_lockfiles(resolved, context, report)?;
-    if context.verbose && resolved.cargo_manifest && resolved.cargo_lock.is_none() {
-        report("note: no Cargo.lock found; left unchanged");
-    }
     Ok(())
 }
 
@@ -1074,149 +1005,324 @@ fn write_lockfiles(
     context: &Context<'_>,
     report: Reporter<'_>,
 ) -> Result<(), Error> {
-    if let Some(lock) = &resolved.cargo_lock {
-        write_cargo_lock(lock, resolved, context, report)?;
-    }
-    for lock in &resolved.npm_locks {
-        write_npm_lock(lock, resolved, context, report)?;
+    let next = next_version(context.plan)?;
+    for (path, rules) in group_by_path(&resolved.lockfiles, |rule| &rule.path) {
+        let Some(first) = rules.first() else {
+            continue;
+        };
+        let relative = first.relative.clone();
+        let original = read_lockfile(&path, &relative)?;
+        let mut updated = original.clone();
+        for rule in rules {
+            updated = apply_lockfile_edit(&updated, rule, next)?;
+        }
+        write_changed(&path, &relative, &original, &updated, context, report)?;
     }
     Ok(())
 }
 
-fn write_cargo_lock(
-    lock: &Path,
-    resolved: &Resolved,
-    context: &Context<'_>,
-    report: Reporter<'_>,
-) -> Result<(), Error> {
-    let relative = relative(context.root, lock);
-    let original = read_text(lock, relative)?;
-    let mut document = parse_toml(&original, relative)?;
-    let name = resolved.cargo_name.as_deref().unwrap_or_default();
-    let mut changed = false;
-    if let Some(packages) = document
-        .as_table_mut()
-        .get_mut("package")
-        .and_then(Item::as_array_of_tables_mut)
-    {
-        for package in packages.iter_mut() {
-            let matches = package.get("name").and_then(Item::as_str) == Some(name)
-                && package.get("source").is_none();
-            if matches {
-                let mut value = toml_edit::Value::from(next_version(context.plan)?.to_string());
-                if let Some(old) = package.get("version").and_then(Item::as_value) {
-                    *value.decor_mut() = old.decor().clone();
-                }
-                package.insert("version", Item::Value(value));
-                changed = true;
-            }
+fn group_by_path<'a, T>(items: &'a [T], path: impl Fn(&T) -> &Path) -> Vec<(PathBuf, Vec<&'a T>)> {
+    let mut groups: Vec<(PathBuf, Vec<&'a T>)> = Vec::new();
+    for item in items {
+        let item_path = path(item);
+        if let Some((_, group)) = groups
+            .iter_mut()
+            .find(|(group_path, _)| group_path == item_path)
+        {
+            group.push(item);
+        } else {
+            groups.push((item_path.to_path_buf(), vec![item]));
         }
     }
-    if !changed {
-        if context.verbose {
-            report(&format!(
-                "note: {} has no entry for {name}; left unchanged",
-                relative.display()
-            ));
-        }
-        return Ok(());
-    }
-    write_changed(
-        lock,
-        relative,
-        &original,
-        &document.to_string(),
-        context,
-        report,
-    )
+    groups
 }
 
-fn write_npm_lock(
-    lock: &Path,
-    resolved: &Resolved,
-    context: &Context<'_>,
-    report: Reporter<'_>,
-) -> Result<(), Error> {
-    let relative = relative(context.root, lock);
-    let original = read_text(lock, relative)?;
-    let mut document = parse_json(&original, relative)?;
-    let next = next_version(context.plan)?.to_string();
-    let Some(object) = document.as_object_mut() else {
-        return Err(Error::Repository(format!(
-            "`{}` is not a JSON object",
+fn read_lockfile(path: &Path, relative: &Path) -> Result<String, Error> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(source) if source.kind() == ErrorKind::NotFound => Err(Error::Repository(format!(
+            "lockfile `{}` does not exist",
             relative.display()
+        ))),
+        Err(source) => Err(Error::Environment(format!(
+            "failed to read `{}`: {source}",
+            relative.display()
+        ))),
+    }
+}
+
+fn apply_lockfile_edit(text: &str, rule: &LockfileTarget, next: &Version) -> Result<String, Error> {
+    match rule.format {
+        TargetFormat::Toml => {
+            let mut document = parse_toml(text, &rule.relative)?;
+            set_lockfile_toml(&mut document, rule, next)?;
+            Ok(document.to_string())
+        }
+        TargetFormat::Json => {
+            let mut document = parse_json(text, &rule.relative)?;
+            set_lockfile_json(&mut document, rule, next)?;
+            let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
+                Error::Environment(format!(
+                    "failed to serialize `{}`: {error}",
+                    rule.relative.display()
+                ))
+            })?;
+            updated.push('\n');
+            Ok(updated)
+        }
+        TargetFormat::Regex => Err(Error::Config(format!(
+            "`{}`: lockfile format must be `toml` or `json`",
+            rule.relative.display()
+        ))),
+    }
+}
+
+fn set_lockfile_toml(
+    document: &mut DocumentMut,
+    rule: &LockfileTarget,
+    next: &Version,
+) -> Result<(), Error> {
+    let (field, path) = lockfile_path_toml(document.as_item(), rule)?;
+    let table =
+        toml_object_mut(document.as_item_mut(), &path).ok_or_else(|| no_lockfile_entry(rule))?;
+    let mut value = toml_edit::Value::from(next.to_string());
+    if let Some(old) = table.get(&field).and_then(Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    table.insert(&field, Item::Value(value));
+    Ok(())
+}
+
+fn lockfile_path_toml(
+    item: &Item,
+    rule: &LockfileTarget,
+) -> Result<(String, Vec<TomlStep>), Error> {
+    let (field, parents) = lockfile_field(rule)?;
+    let candidates: Vec<(Vec<TomlStep>, &dyn TableLike)> = toml_candidates(item, parents)
+        .into_iter()
+        .filter(|(_, candidate)| toml_matches(*candidate, rule))
+        .collect();
+    match candidates.len() {
+        0 => Err(no_lockfile_entry(rule)),
+        1 => candidates
+            .into_iter()
+            .next()
+            .map(|(path, _)| (field, path))
+            .ok_or_else(|| no_lockfile_entry(rule)),
+        count => Err(several_lockfile_entries(rule, count)),
+    }
+}
+
+#[derive(Clone)]
+enum TomlStep {
+    Key(String),
+    Index(usize),
+}
+
+enum TomlNode<'a> {
+    Table(&'a dyn TableLike),
+    Array(&'a ArrayOfTables),
+}
+
+fn toml_candidates<'a>(
+    item: &'a Item,
+    segments: &[KeySegment],
+) -> Vec<(Vec<TomlStep>, &'a dyn TableLike)> {
+    let Some(root) = item.as_table_like() else {
+        return Vec::new();
+    };
+    let mut current: Vec<(Vec<TomlStep>, TomlNode<'a>)> = vec![(Vec::new(), TomlNode::Table(root))];
+    for segment in segments {
+        let mut next = Vec::new();
+        for (path, node) in current {
+            match (segment, node) {
+                (KeySegment::Name(name), TomlNode::Table(table)) => {
+                    if let Some(child) = table.get(name) {
+                        let mut path = path;
+                        path.push(TomlStep::Key(name.clone()));
+                        push_toml_node(&mut next, path, child);
+                    }
+                }
+                (KeySegment::Wildcard, TomlNode::Table(table)) => {
+                    for (name, child) in table.iter() {
+                        let mut path = path.clone();
+                        path.push(TomlStep::Key(name.to_owned()));
+                        push_toml_node(&mut next, path, child);
+                    }
+                }
+                (KeySegment::Wildcard, TomlNode::Array(array)) => {
+                    for (index, table) in array.iter().enumerate() {
+                        let mut path = path.clone();
+                        path.push(TomlStep::Index(index));
+                        next.push((path, TomlNode::Table(table)));
+                    }
+                }
+                (KeySegment::Name(_), TomlNode::Array(_)) => {}
+            }
+        }
+        current = next;
+    }
+    current
+        .into_iter()
+        .filter_map(|(path, node)| match node {
+            TomlNode::Table(table) => Some((path, table)),
+            TomlNode::Array(_) => None,
+        })
+        .collect()
+}
+
+fn push_toml_node<'a>(
+    next: &mut Vec<(Vec<TomlStep>, TomlNode<'a>)>,
+    path: Vec<TomlStep>,
+    child: &'a Item,
+) {
+    if let Some(table) = child.as_table_like() {
+        next.push((path, TomlNode::Table(table)));
+    } else if let Some(array) = child.as_array_of_tables() {
+        next.push((path, TomlNode::Array(array)));
+    }
+}
+
+fn toml_object_mut<'a>(item: &'a mut Item, path: &[TomlStep]) -> Option<&'a mut dyn TableLike> {
+    let Some((first, rest)) = path.split_first() else {
+        return item.as_table_like_mut();
+    };
+    match first {
+        TomlStep::Key(name) => toml_object_mut(item.as_table_like_mut()?.get_mut(name)?, rest),
+        TomlStep::Index(position) => {
+            let table = item.as_array_of_tables_mut()?.get_mut(*position)?;
+            toml_table_mut(table, rest)
+        }
+    }
+}
+
+fn toml_table_mut<'a>(table: &'a mut Table, path: &[TomlStep]) -> Option<&'a mut dyn TableLike> {
+    let Some((first, rest)) = path.split_first() else {
+        return Some(table);
+    };
+    match first {
+        TomlStep::Key(name) => toml_object_mut(table.get_mut(name)?, rest),
+        TomlStep::Index(_) => None,
+    }
+}
+
+fn toml_matches(table: &dyn TableLike, rule: &LockfileTarget) -> bool {
+    rule.r#where
+        .iter()
+        .all(|(field, value)| table.get(field).and_then(Item::as_str) == Some(value.as_str()))
+        && rule.absent.iter().all(|field| table.get(field).is_none())
+}
+
+fn set_lockfile_json(
+    document: &mut serde_json::Value,
+    rule: &LockfileTarget,
+    next: &Version,
+) -> Result<(), Error> {
+    let (field, path) = lockfile_path_json(document, rule)?;
+    let mut current = document;
+    for name in &path {
+        current = current
+            .as_object_mut()
+            .and_then(|object| object.get_mut(name))
+            .ok_or_else(|| no_lockfile_entry(rule))?;
+    }
+    let object = current
+        .as_object_mut()
+        .ok_or_else(|| no_lockfile_entry(rule))?;
+    object.insert(field, serde_json::Value::String(next.to_string()));
+    Ok(())
+}
+
+fn lockfile_path_json(
+    value: &serde_json::Value,
+    rule: &LockfileTarget,
+) -> Result<(String, Vec<String>), Error> {
+    let (field, parents) = lockfile_field(rule)?;
+    let candidates: Vec<(Vec<String>, &serde_json::Value)> = json_candidates(value, parents)
+        .into_iter()
+        .filter(|(_, candidate)| json_matches(candidate, rule))
+        .collect();
+    match candidates.len() {
+        0 => Err(no_lockfile_entry(rule)),
+        1 => candidates
+            .into_iter()
+            .next()
+            .map(|(path, _)| (field, path))
+            .ok_or_else(|| no_lockfile_entry(rule)),
+        count => Err(several_lockfile_entries(rule, count)),
+    }
+}
+
+fn json_candidates<'a>(
+    value: &'a serde_json::Value,
+    segments: &[KeySegment],
+) -> Vec<(Vec<String>, &'a serde_json::Value)> {
+    let mut current = vec![(Vec::new(), value)];
+    for segment in segments {
+        let mut next = Vec::new();
+        for (path, value) in current {
+            let Some(object) = value.as_object() else {
+                continue;
+            };
+            match segment {
+                KeySegment::Name(name) => {
+                    if let Some(child) = object.get(name) {
+                        let mut path = path;
+                        path.push(name.clone());
+                        next.push((path, child));
+                    }
+                }
+                KeySegment::Wildcard => {
+                    for (name, child) in object {
+                        let mut path = path.clone();
+                        path.push(name.clone());
+                        next.push((path, child));
+                    }
+                }
+            }
+        }
+        current = next;
+    }
+    current
+}
+
+fn json_matches(value: &serde_json::Value, rule: &LockfileTarget) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    rule.r#where.iter().all(|(field, expected)| {
+        object.get(field).and_then(serde_json::Value::as_str) == Some(expected.as_str())
+    }) && rule.absent.iter().all(|field| !object.contains_key(field))
+}
+
+fn lockfile_field(rule: &LockfileTarget) -> Result<(String, &[KeySegment]), Error> {
+    let key = &rule.key;
+    let Some((last, parents)) = key.segments().split_last() else {
+        return Err(Error::Config(format!("`{}` is empty", key.as_str())));
+    };
+    let KeySegment::Name(field) = last else {
+        return Err(Error::Config(format!(
+            "`{}` ends with a wildcard",
+            key.as_str()
         )));
     };
-    let member = match (&resolved.manifest_dir, &resolved.npm_lock_dir) {
-        (Some(manifest), Some(lock_dir)) => manifest != lock_dir,
-        _ => false,
-    };
-    let mut changed = false;
-    if member {
-        let member_path = resolve_workspace_path(resolved, lock_dir_of(lock));
-        let packages = object
-            .get_mut("packages")
-            .and_then(serde_json::Value::as_object_mut);
-        match (packages, member_path) {
-            (Some(packages), Some(member_path)) => {
-                if let Some(entry) = packages
-                    .get_mut(&member_path)
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    entry.insert("version".to_owned(), serde_json::Value::String(next));
-                    changed = true;
-                }
-            }
-            _ => {
-                if context.verbose {
-                    report(&format!(
-                        "skip {}: lockfile version 1 has no workspace entries",
-                        relative.display()
-                    ));
-                }
-            }
-        }
-    } else {
-        object.insert(
-            "version".to_owned(),
-            serde_json::Value::String(next.clone()),
-        );
-        if let Some(root) = object
-            .get_mut("packages")
-            .and_then(serde_json::Value::as_object_mut)
-            .and_then(|packages| packages.get_mut(""))
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            root.insert("version".to_owned(), serde_json::Value::String(next));
-        }
-        changed = true;
-    }
-    if !changed {
-        return Ok(());
-    }
-    let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
-        Error::Environment(format!(
-            "failed to serialize `{}`: {error}",
-            relative.display()
-        ))
-    })?;
-    updated.push('\n');
-    write_changed(lock, relative, &original, &updated, context, report)
+    Ok((field.clone(), parents))
 }
 
-fn lock_dir_of(lock: &Path) -> &Path {
-    lock.parent().unwrap_or_else(|| Path::new("."))
+fn no_lockfile_entry(rule: &LockfileTarget) -> Error {
+    Error::Repository(format!(
+        "lockfile `{}` has no entry matching `{}`",
+        rule.relative.display(),
+        rule.key.as_str()
+    ))
 }
 
-fn resolve_workspace_path(resolved: &Resolved, lock_dir: &Path) -> Option<String> {
-    let manifest = resolved.manifest_dir.as_deref()?;
-    let path = manifest.strip_prefix(lock_dir).ok()?;
-    let text = path.to_string_lossy().replace('\\', "/");
-    Some(if text.is_empty() {
-        ".".to_owned()
-    } else {
-        text
-    })
+fn several_lockfile_entries(rule: &LockfileTarget, count: usize) -> Error {
+    Error::Repository(format!(
+        "lockfile `{}` matches {count} entries for `{}`; expected 1",
+        rule.relative.display(),
+        rule.key.as_str()
+    ))
 }
 
 fn run_changelog(
@@ -1368,18 +1474,6 @@ fn heading_version(line: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_owned())
 }
 
-fn group_targets(targets: &[TargetFile]) -> Vec<(PathBuf, Vec<&TargetFile>)> {
-    let mut groups: Vec<(PathBuf, Vec<&TargetFile>)> = Vec::new();
-    for target in targets {
-        if let Some((_, group)) = groups.iter_mut().find(|(path, _)| path == &target.path) {
-            group.push(target);
-        } else {
-            groups.push((target.path.clone(), vec![target]));
-        }
-    }
-    groups
-}
-
 fn apply_edit(text: &str, target: &TargetFile, next: &Version) -> Result<String, Error> {
     match target.format {
         TargetFormat::Toml => {
@@ -1521,15 +1615,6 @@ fn read_text(path: &Path, relative: &Path) -> Result<String, Error> {
             relative.display()
         ))),
     }
-}
-
-fn lookup_toml<'a>(table: &'a Table, key: &str) -> Option<&'a Item> {
-    let mut segments = key.split('.');
-    let mut item = table.get(segments.next()?)?;
-    for segment in segments {
-        item = item.as_table_like()?.get(segment)?;
-    }
-    Some(item)
 }
 
 fn resolve_toml_mut<'a>(item: &'a mut Item, target: &TargetFile) -> Result<&'a mut Item, Error> {
