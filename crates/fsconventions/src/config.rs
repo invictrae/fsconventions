@@ -39,10 +39,9 @@ const VERSION_KEYS: [&str; 8] = [
     "type-bumps",
     "packages",
 ];
-const PACKAGE_KEYS: [&str; 9] = [
+const PACKAGE_KEYS: [&str; 8] = [
     "name",
     "path",
-    "manifest",
     "changelog",
     "include",
     "exclude",
@@ -130,7 +129,7 @@ pub struct VersionConfig {
     pub first_version: Version,
     /// How a breaking change bumps a `0.y.z` version.
     pub breaking_pre_1: BreakingPre1,
-    /// Whether the version step writes manifests, targets and lockfiles.
+    /// Whether the version step writes targets and lockfiles.
     pub write_version: bool,
     /// Whether the release tag is created.
     pub tag: bool,
@@ -188,9 +187,6 @@ pub struct Package {
     pub name: String,
     /// Repository-root-relative package directory.
     pub path: PathBuf,
-    /// Manifest location; inferred when absent.
-    #[serde(default)]
-    pub manifest: Manifest,
     /// Changelog path; inferred when absent.
     #[serde(default)]
     pub changelog: Option<PathBuf>,
@@ -269,32 +265,6 @@ pub struct Workspace {
     pub table: String,
     /// Field set to `true` when the requirement is inherited.
     pub marker: String,
-}
-
-/// Where a package's authoritative `Cargo.toml` or `package.json` lives.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum Manifest {
-    /// Infer `Cargo.toml`, then `package.json`.
-    #[default]
-    Auto,
-    /// The package has no manifest and releases from tags alone.
-    Disabled,
-    /// An explicit manifest path.
-    Path(PathBuf),
-}
-
-impl<'de> Deserialize<'de> for Manifest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        Ok(if value == "none" {
-            Self::Disabled
-        } else {
-            Self::Path(PathBuf::from(value))
-        })
-    }
 }
 
 /// One extra file that carries the package version.
@@ -465,8 +435,6 @@ pub struct ResolvedPackage {
     pub path: PathBuf,
     /// Package directory, resolved against the repository root.
     pub directory: PathBuf,
-    /// Where the authoritative manifest lives.
-    pub manifest: Manifest,
     /// Configured changelog path, repository-root-relative.
     pub changelog: Option<PathBuf>,
     /// Version targets in declaration order.
@@ -495,7 +463,6 @@ impl LoadedConfig {
                     .to_owned(),
                 path: PathBuf::new(),
                 directory: self.root.clone(),
-                manifest: Manifest::Auto,
                 changelog: None,
                 files: Vec::new(),
                 lockfiles: Vec::new(),
@@ -524,7 +491,6 @@ impl LoadedConfig {
                     name: package.name.clone(),
                     path: package.path.clone(),
                     directory,
-                    manifest: package.manifest.clone(),
                     changelog: package.changelog.clone(),
                     files: package.files.clone(),
                     lockfiles: package.lockfiles.clone(),
@@ -668,17 +634,6 @@ impl Config {
             }
             let label = format!("version.packages[{index}].path");
             check_relative(&package.path, &label)?;
-            if let Manifest::Path(manifest) = &package.manifest {
-                let manifest_label = format!("version.packages[{index}].manifest");
-                check_relative(manifest, &manifest_label)?;
-                let name = manifest.file_name().and_then(OsStr::to_str);
-                if !matches!(name, Some("Cargo.toml" | "package.json")) {
-                    return Err(config_error(format!(
-                        "{manifest_label}: `{}` must be `Cargo.toml` or `package.json`, or `none`",
-                        manifest.display()
-                    )));
-                }
-            }
             if let Some(changelog) = &package.changelog {
                 check_relative(changelog, &format!("version.packages[{index}].changelog"))?;
             }
@@ -1349,21 +1304,13 @@ types = ["feat"]
 
     #[test]
     fn package_file_paths_must_stay_inside_the_repository() {
-        for (key, value) in [
-            ("manifest", "../Cargo.toml"),
-            ("changelog", "/CHANGELOG.md"),
-        ] {
-            let error = parse(&format!(
-                "[[version.packages]]\nname = \"api\"\npath = \"api\"\n{key} = \"{value}\"\n"
-            ))
-            .unwrap_err()
-            .to_string();
-            assert!(
-                error.contains(&format!("version.packages[0].{key}")),
-                "{error}"
-            );
-            assert!(error.contains(value), "{error}");
-        }
+        let error = parse(
+            "[[version.packages]]\nname = \"api\"\npath = \"api\"\nchangelog = \"/CHANGELOG.md\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("version.packages[0].changelog"), "{error}");
+        assert!(error.contains("/CHANGELOG.md"), "{error}");
 
         let error = parse(
             r#"
@@ -1541,7 +1488,6 @@ docs = "patch"
 [[version.packages]]
 name = "api"
 path = "crates/api"
-manifest = "none"
 
 [[version.packages.files]]
 path = "crates/api/src/version.rs"
@@ -1555,7 +1501,6 @@ regex = "VERSION: &str = \"([0-9.]+)\""
             config.version.type_bumps.get("docs"),
             Some(&TypeBump::Patch)
         );
-        assert_eq!(config.version.packages[0].manifest, Manifest::Disabled);
         assert_eq!(
             config.version.packages[0].files[0].format,
             TargetFormat::Regex
@@ -2040,16 +1985,15 @@ regex = "([0-9.]+)"
     }
 
     #[test]
-    fn manifest_paths_must_be_cargo_or_npm() {
-        let error = parse("[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/version.toml\"\n")
+    fn manifest_is_an_unknown_package_key() {
+        for manifest in ["none", "api/Cargo.toml"] {
+            let error = parse(&format!(
+                "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"{manifest}\"\n"
+            ))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("version.packages[0].manifest"), "{error}");
-
-        parse(
-            "[[version.packages]]\nname = \"api\"\npath = \"api\"\nmanifest = \"api/Cargo.toml\"\n",
-        )
-        .unwrap();
+            assert_eq!(error, "unknown key `version.packages[0].manifest`");
+        }
     }
 
     #[test]

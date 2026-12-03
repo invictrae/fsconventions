@@ -818,10 +818,7 @@ fn a_dependent_without_a_section_is_skipped_silently() {
 #[test]
 fn a_released_package_without_a_name_is_a_note() {
     let mut fixture = common::Fixture::init().unwrap();
-    let config = config(&[cargo("api", "crates/api").replace(
-        "path = \"crates/api\"\n",
-        "path = \"crates/api\"\nmanifest = \"none\"\n",
-    )]);
+    let config = config(&[cargo("api", "crates/api")]);
     fixture
         .commit_files(
             "chore: start\n",

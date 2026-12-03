@@ -13,7 +13,7 @@ pub use bump::{
 pub use commit::{CommitMessage, HeaderError, HeaderErrorKind, parse};
 pub use config::{
     BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, Dependents, Key,
-    KeySegment, LoadedConfig, LockfileRule, Manifest, Package, Requirement, ResolvedPackage,
+    KeySegment, LoadedConfig, LockfileRule, Package, Requirement, ResolvedPackage,
     Target, TargetFormat, TypeBump, VersionConfig, Workspace, load,
 };
 pub use diagnostic::Diagnostic;
