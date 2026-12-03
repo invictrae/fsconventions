@@ -519,3 +519,429 @@ fn config_option_rejects_outside_missing_and_directory_targets() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("it is a directory"));
 }
+
+#[test]
+fn an_npm_workspace_member_gets_its_package_lock_rule() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"private\": true,\n  \"workspaces\": [\"packages/*\"]\n}\n",
+            ),
+            (
+                "packages/web/package.json",
+                "{\n  \"name\": \"web\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("  npm    packages/web/package.json"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !stderr(&output).contains("skipped package.json"),
+        "{}",
+        stderr(&output)
+    );
+
+    let parsed = config(fixture.path()).unwrap();
+    assert_eq!(parsed.version.tag_template, "v{version}");
+    assert_eq!(parsed.version.packages.len(), 1);
+    let package = &parsed.version.packages[0];
+    assert_eq!(package.name, "web");
+    assert_eq!(package.path, PathBuf::from("packages/web"));
+    assert_eq!(package.files.len(), 1);
+    assert_eq!(
+        package.files[0].path,
+        PathBuf::from("packages/web/package.json")
+    );
+    assert_eq!(package.files[0].format, fsconventions::TargetFormat::Json);
+    assert_eq!(package.files[0].key.as_deref(), Some("version"));
+    assert_eq!(package.lockfiles.len(), 1);
+    assert_eq!(
+        package.lockfiles[0].path,
+        PathBuf::from("package-lock.json")
+    );
+    assert_eq!(
+        package.lockfiles[0].format,
+        fsconventions::TargetFormat::Json
+    );
+    assert_eq!(package.lockfiles[0].key, "packages[\"{path}\"].version");
+    let dependents = package.dependents.as_ref().unwrap();
+    assert_eq!(
+        dependents.manifest,
+        PathBuf::from("packages/web/package.json")
+    );
+    assert_eq!(dependents.name_key, "name");
+    assert_eq!(
+        dependents.requirement,
+        Some(fsconventions::Requirement::Npm)
+    );
+    assert_eq!(
+        dependents.tables,
+        [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies"
+        ]
+    );
+    assert_eq!(dependents.rename_key, None);
+    assert_eq!(dependents.workspace, None);
+}
+
+#[test]
+fn a_standalone_root_npm_package_gets_both_lockfile_rules() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("  npm    package.json"),
+        "{}",
+        stderr(&output)
+    );
+
+    let parsed = config(fixture.path()).unwrap();
+    assert_eq!(parsed.version.tag_template, "v{version}");
+    assert_eq!(parsed.version.packages.len(), 1);
+    let package = &parsed.version.packages[0];
+    assert_eq!(package.name, "demo");
+    assert_eq!(package.path, PathBuf::from(""));
+    assert_eq!(package.files.len(), 1);
+    assert_eq!(package.files[0].path, PathBuf::from("package.json"));
+    assert_eq!(package.files[0].format, fsconventions::TargetFormat::Json);
+    assert_eq!(package.files[0].key.as_deref(), Some("version"));
+    assert_eq!(package.lockfiles.len(), 2);
+    assert_eq!(
+        package.lockfiles[0].path,
+        PathBuf::from("package-lock.json")
+    );
+    assert_eq!(package.lockfiles[0].key, "version");
+    assert_eq!(
+        package.lockfiles[1].path,
+        PathBuf::from("package-lock.json")
+    );
+    assert_eq!(package.lockfiles[1].key, "packages[\"{path}\"].version");
+    let dependents = package.dependents.as_ref().unwrap();
+    assert_eq!(dependents.manifest, PathBuf::from("package.json"));
+    assert_eq!(dependents.name_key, "name");
+    assert_eq!(
+        dependents.requirement,
+        Some(fsconventions::Requirement::Npm)
+    );
+}
+
+#[test]
+fn a_hybrid_package_gets_both_targets_and_the_cargo_name() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"bindings\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "package.json",
+                "{\n  \"name\": \"bindings-js\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            ("Cargo.lock", ""),
+            ("package-lock.json", "{\"lockfileVersion\": 3}\n"),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("  cargo  Cargo.toml\n  npm    package.json"),
+        "{}",
+        stderr(&output)
+    );
+
+    let parsed = config(fixture.path()).unwrap();
+    assert_eq!(parsed.version.packages.len(), 1);
+    let package = &parsed.version.packages[0];
+    assert_eq!(package.name, "bindings");
+    assert_eq!(package.path, PathBuf::from(""));
+    assert_eq!(package.files.len(), 2);
+    assert_eq!(package.files[0].path, PathBuf::from("Cargo.toml"));
+    assert_eq!(package.files[0].key.as_deref(), Some("package.version"));
+    assert_eq!(package.files[1].path, PathBuf::from("package.json"));
+    assert_eq!(package.files[1].key.as_deref(), Some("version"));
+    assert_eq!(package.lockfiles[0].path, PathBuf::from("Cargo.lock"));
+    assert_eq!(package.lockfiles[0].key, "package.*.version");
+    assert_eq!(package.lockfiles[1].key, "version");
+    assert_eq!(package.lockfiles[2].key, "packages[\"{path}\"].version");
+    let dependents = package.dependents.as_ref().unwrap();
+    assert_eq!(dependents.manifest, PathBuf::from("Cargo.toml"));
+    assert_eq!(
+        dependents.requirement,
+        Some(fsconventions::Requirement::Cargo)
+    );
+}
+
+#[test]
+fn a_hybrid_version_mismatch_fails_and_writes_nothing() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "bindings/Cargo.toml",
+                "[package]\nname = \"bindings\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "bindings/package.json",
+                "{\n  \"name\": \"bindings\",\n  \"version\": \"0.2.0\"\n}\n",
+            ),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "cannot write conventions.toml: `bindings/Cargo.toml` and `bindings/package.json` declare different versions (0.1.0 and 0.2.0); align them or configure manually"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.path().join("conventions.toml").exists());
+}
+
+#[test]
+fn npm_manifests_without_a_name_or_version_are_skipped_with_notes() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+            ),
+            (
+                "nameless-root/package.json",
+                "{\n  \"version\": \"0.1.0\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+            ),
+            (
+                "packages/versionless/package.json",
+                "{\n  \"name\": \"versionless\"\n}\n",
+            ),
+            (
+                "packages/nameless/package.json",
+                "{\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            (
+                "packages/ok/package.json",
+                "{\n  \"name\": \"ok\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let diagnostics = stderr(&output);
+    assert!(
+        diagnostics.contains("skipped packages/versionless/package.json: no version"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("skipped packages/nameless/package.json: no name"),
+        "{diagnostics}"
+    );
+    assert!(
+        !diagnostics.contains("skipped package.json"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("skipped nameless-root/package.json: no name"),
+        "{diagnostics}"
+    );
+    let parsed = config(fixture.path()).unwrap();
+    assert_eq!(parsed.version.packages.len(), 1);
+    assert_eq!(parsed.version.packages[0].name, "ok");
+}
+
+#[test]
+fn only_package_lock_json_produces_npm_lockfile_rules() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"demo\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            ("npm-shrinkwrap.json", "{}\n"),
+            ("yarn.lock", ""),
+            ("pnpm-lock.yaml", ""),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        config(fixture.path()).unwrap().version.packages[0]
+            .lockfiles
+            .len(),
+        0
+    );
+
+    fs::write(fixture.path().join("package-lock.json"), "{}\n").unwrap();
+    let output = run(fixture.path(), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        config(fixture.path()).unwrap().version.packages[0]
+            .lockfiles
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn an_invalid_npm_name_fails_and_writes_nothing() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[(
+            "package.json",
+            "{\n  \"name\": \"Demo\",\n  \"version\": \"0.1.0\"\n}\n",
+        )],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "cannot write conventions.toml: package name `Demo` from `package.json` must match `^[a-z0-9][a-z0-9._-]*$`; rename it or configure manually"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.path().join("conventions.toml").exists());
+}
+
+#[test]
+fn a_duplicate_name_across_ecosystems_fails_and_writes_nothing() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "crates/api/Cargo.toml",
+                "[package]\nname = \"api\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "packages/api/package.json",
+                "{\n  \"name\": \"api\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "cannot write conventions.toml: package name `api` is declared by both `crates/api/Cargo.toml` and `packages/api/package.json`; rename one or configure manually"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.path().join("conventions.toml").exists());
+}
+
+#[test]
+fn an_npm_workspace_writes_one_package_per_member() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+            ),
+            (
+                "packages/core/package.json",
+                "{\n  \"name\": \"core\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            (
+                "packages/web/package.json",
+                "{\n  \"name\": \"web\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+            ("package-lock.json", "{}\n"),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let parsed = config(fixture.path()).unwrap();
+    assert_eq!(parsed.version.tag_template, "{package}-v{version}");
+    let names: Vec<_> = parsed
+        .version
+        .packages
+        .iter()
+        .map(|package| package.name.as_str())
+        .collect();
+    assert_eq!(names, ["core", "web"]);
+    assert_eq!(
+        parsed.version.packages[1].lockfiles[0].key,
+        "packages[\"{path}\"].version"
+    );
+}
+
+#[test]
+fn an_npm_workspace_root_with_a_version_is_nested_and_fails() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "package.json",
+                "{\n  \"name\": \"root\",\n  \"version\": \"0.1.0\",\n  \"workspaces\": [\"packages/*\"]\n}\n",
+            ),
+            (
+                "packages/web/package.json",
+                "{\n  \"name\": \"web\",\n  \"version\": \"0.1.0\"\n}\n",
+            ),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains(
+            "cannot write conventions.toml: `packages/web/package.json` is nested inside `package.json` (the repository root); the config forbids nested package paths"
+        ),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!fixture.path().join("conventions.toml").exists());
+}
