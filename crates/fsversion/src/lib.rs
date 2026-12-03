@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod dependents;
+pub mod init;
 pub mod plan;
 
 pub use apply::{Failure, apply};

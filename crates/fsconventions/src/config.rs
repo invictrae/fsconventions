@@ -759,6 +759,12 @@ pub fn worktree_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Returns the config file discovery would load for `cwd`, if one exists.
+#[must_use]
+pub fn discover_config(cwd: &Path) -> Option<PathBuf> {
+    discover(cwd, worktree_root(cwd).as_deref())
+}
+
 fn read(path: PathBuf, root: PathBuf) -> Result<LoadedConfig, Error> {
     let text = fs::read_to_string(&path).map_err(|source| Error::Io {
         path: path.clone(),

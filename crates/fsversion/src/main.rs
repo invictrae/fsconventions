@@ -19,6 +19,8 @@ Options:
       --dry-run            Run every check and write nothing
       --json               Print one JSON object instead of the plan line
       --config <PATH>      Load this config instead of walking up from the cwd
+      --init               Write a conventions.toml from detected packages
+      --force              Overwrite an existing config (with --init)
   -q, --quiet              Suppress non-error diagnostics
   -v, --verbose            Print every commit's disposition
       --color <WHEN>       auto, always, or never
@@ -46,6 +48,8 @@ struct Options {
     format: Format,
     config: Option<PathBuf>,
     diagnostics: Diagnostics,
+    init: bool,
+    force: bool,
 }
 
 impl Options {
@@ -92,6 +96,9 @@ fn run() -> Result<u8, CliError> {
         code: 3,
         message: format!("failed to read the working directory: {source}"),
     })?;
+    if options.init {
+        return run_init(&cwd, &options);
+    }
     let loaded = fsconventions::load(&cwd, options.config.as_deref())
         .map_err(|error| config_error(&error))?;
     let packages = loaded.packages().map_err(|error| config_error(&error))?;
@@ -170,6 +177,20 @@ fn run() -> Result<u8, CliError> {
         print_json(&plan)?;
     }
     Ok(0)
+}
+
+fn run_init(cwd: &std::path::Path, options: &Options) -> Result<u8, CliError> {
+    fsversion::init::run(
+        cwd,
+        options.config.as_deref(),
+        options.force,
+        options.dry_run,
+    )
+    .map_err(|error| CliError {
+        code: error.code(),
+        message: error.to_string(),
+    })
+    .map(|()| 0)
 }
 
 fn print_json(plan: &Plan) -> Result<(), CliError> {
@@ -252,6 +273,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
         format: Format::Line,
         config: None,
         diagnostics: Diagnostics::Normal,
+        init: false,
+        force: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -280,6 +303,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
             "--tag" => options.steps.push(fsversion::Step::Tag),
             "--dry-run" => options.dry_run = true,
             "--json" => options.format = Format::Json,
+            "--init" => options.init = true,
+            "--force" => options.force = true,
             "-q" | "--quiet" => options.diagnostics = Diagnostics::Quiet,
             "-v" | "--verbose" => options.diagnostics = Diagnostics::Verbose,
             _ => {
@@ -297,10 +322,37 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
             }
         }
     }
-    if options.wants(fsversion::Step::Tag) && !options.wants(fsversion::Step::Commit) {
-        return Err(invocation_error("--tag requires --commit"));
+    if options.init {
+        if let Some(flag) = init_conflict(&options) {
+            return Err(invocation_error(format!(
+                "--init cannot be combined with {flag}"
+            )));
+        }
+    } else {
+        if options.force {
+            return Err(invocation_error("--force requires --init"));
+        }
+        if options.wants(fsversion::Step::Tag) && !options.wants(fsversion::Step::Commit) {
+            return Err(invocation_error("--tag requires --commit"));
+        }
     }
     Ok(Invocation::Run(options))
+}
+
+fn init_conflict(options: &Options) -> Option<&'static str> {
+    if options.package.is_some() {
+        Some("--package")
+    } else if options.wants(fsversion::Step::Changelog) {
+        Some("--changelog")
+    } else if options.wants(fsversion::Step::Commit) {
+        Some("--commit")
+    } else if options.wants(fsversion::Step::Tag) {
+        Some("--tag")
+    } else if options.format == Format::Json {
+        Some("--json")
+    } else {
+        None
+    }
 }
 
 fn check_color(value: &str) -> Result<(), CliError> {

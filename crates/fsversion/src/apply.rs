@@ -1538,7 +1538,7 @@ fn write_changed(
     Ok(())
 }
 
-fn write_atomic(path: &Path, contents: &str) -> Result<(), Error> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<(), Error> {
     let directory = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|source| {
         Error::Environment(format!(

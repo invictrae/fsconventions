@@ -11,6 +11,7 @@ repository.workspace = true
 fschangelog.workspace = true
 fsconventions.workspace = true
 gix = { workspace = true, features = ["command"] }
+ignore.workspace = true
 regex.workspace = true
 semver.workspace = true
 serde.workspace = true
