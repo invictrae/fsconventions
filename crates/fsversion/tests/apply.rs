@@ -1241,6 +1241,128 @@ fn a_dirty_owned_path_is_noted_and_committed() {
 }
 
 #[test]
+fn a_dirty_changelog_without_the_changelog_step_exits_one() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fs::write(
+        fixture.path().join("CHANGELOG.md"),
+        "# Changelog\n\n## [1.0.0] - 2020-01-01\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("uncommitted changes outside the release paths: CHANGELOG.md"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        read(&fixture.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"1.0.0\"")
+    );
+}
+
+#[test]
+fn a_dirty_changelog_with_the_changelog_step_is_noted_and_committed() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fs::write(
+        fixture.path().join("CHANGELOG.md"),
+        "# Changelog\n\n## [1.0.0] - 2020-01-01\n",
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--changelog", "--commit"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("note: CHANGELOG.md has uncommitted changes (release-owned)"),
+        "{}",
+        stderr(&output)
+    );
+    let changelog = read(&fixture.path().join("CHANGELOG.md")).unwrap();
+    assert!(changelog.contains("## [1.1.0] - "), "{changelog}");
+    assert!(changelog.contains("## [1.0.0] - 2020-01-01"), "{changelog}");
+}
+
+#[test]
+fn a_dirty_owned_lockfile_is_noted_and_committed() {
+    let fixture = with_identity(cargo_repository().unwrap()).unwrap();
+    let lock = read(&fixture.path().join("Cargo.lock")).unwrap();
+    fs::write(
+        fixture.path().join("Cargo.lock"),
+        format!("{lock}\n# local edit\n"),
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("note: Cargo.lock has uncommitted changes (release-owned)"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        read(&fixture.path().join("Cargo.lock"))
+            .unwrap()
+            .contains("name = \"demo\"\nversion = \"1.1.0\"")
+    );
+}
+
+#[test]
+fn a_dirty_lockfile_is_outside_the_release_paths_when_write_version_is_false() {
+    let mut fixture = with_identity(cargo_repository().unwrap()).unwrap();
+    let conventions = read(&fixture.path().join("conventions.toml")).unwrap();
+    fixture
+        .commit_files(
+            "chore: stop writing versions\n",
+            3,
+            &[(
+                "conventions.toml",
+                format!("[version]\nwrite-version = false\n\n{conventions}").as_str(),
+            )],
+        )
+        .unwrap();
+    let lock = read(&fixture.path().join("Cargo.lock")).unwrap();
+    fs::write(
+        fixture.path().join("Cargo.lock"),
+        format!("{lock}\n# local edit\n"),
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("uncommitted changes outside the release paths: Cargo.lock"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn a_staged_path_outside_the_release_paths_exits_one() {
+    let fixture = with_identity(release_repository().unwrap()).unwrap();
+    fixture
+        .stage(
+            "src/lib.rs",
+            "pub fn a() {}\npub fn b() {}\npub fn staged() {}\n",
+        )
+        .unwrap();
+
+    let output = run(fixture.path(), &["--commit"]).unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("staged changes outside the release paths: src/lib.rs"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn commit_signing_follows_the_git_configuration() {
     let fixture = with_identity(release_repository().unwrap()).unwrap();
     fixture
