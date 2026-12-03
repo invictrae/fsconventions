@@ -440,6 +440,34 @@ fn an_existing_config_is_refused_unless_forced() {
             .unwrap()
             .starts_with("# conventions.toml")
     );
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("it already exists; pass --force to overwrite"));
+}
+
+#[test]
+fn dry_run_does_not_refuse_an_existing_config() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            ),
+            ("conventions.toml", "old\n"),
+        ],
+    )
+    .unwrap();
+
+    let output = run(fixture.path(), &["--init", "--dry-run"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).starts_with("# conventions.toml"));
+    assert_eq!(
+        fs::read_to_string(fixture.path().join("conventions.toml")).unwrap(),
+        "old\n"
+    );
 }
 
 #[test]
@@ -467,6 +495,149 @@ fn config_option_redirects_the_write() {
     assert!(!fixture.path().join("conventions.toml").exists());
     let text = fs::read_to_string(fixture.path().join("custom/conventions.toml")).unwrap();
     fsconventions::Config::from_toml(&text).unwrap();
+}
+
+#[test]
+fn an_absolute_config_inside_the_worktree_is_used_as_is() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            ),
+            ("custom/.keep", ""),
+        ],
+    )
+    .unwrap();
+    let target = fixture.path().join("custom/conventions.toml");
+
+    let output = run(
+        fixture.path(),
+        &["--init", "--config", target.to_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote "), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("custom/conventions.toml"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(target.is_file());
+}
+
+#[test]
+fn inside_a_worktree_a_subdirectory_writes_to_the_root() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            ),
+            ("sub/.keep", ""),
+        ],
+    )
+    .unwrap();
+
+    let output = run(&fixture.path().join("sub"), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    assert!(fixture.path().join("conventions.toml").is_file());
+    assert!(!fixture.path().join("sub/conventions.toml").exists());
+}
+
+#[test]
+fn a_config_found_above_the_working_directory_is_the_target() {
+    let fixture = common::Fixture::init().unwrap();
+    write(
+        fixture.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            ),
+            ("conventions.toml", "old\n"),
+            ("sub/.keep", ""),
+        ],
+    )
+    .unwrap();
+
+    let output = run(&fixture.path().join("sub"), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    assert!(
+        fs::read_to_string(fixture.path().join("conventions.toml"))
+            .unwrap()
+            .starts_with("# conventions.toml")
+    );
+}
+
+#[test]
+fn outside_a_worktree_the_default_target_is_the_working_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    write(
+        directory.path(),
+        &[(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )],
+    )
+    .unwrap();
+
+    let output = run(directory.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    assert!(directory.path().join("conventions.toml").is_file());
+}
+
+#[test]
+fn outside_a_worktree_discovery_does_not_walk_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let sub = directory.path().join("sub");
+    write(directory.path(), &[("conventions.toml", "old\n")]).unwrap();
+    write(
+        &sub,
+        &[("package.json", "{\"name\":\"demo\",\"version\":\"0.1.0\"}")],
+    )
+    .unwrap();
+
+    let output = run(&sub, &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    assert!(sub.join("conventions.toml").is_file());
+    assert_eq!(
+        fs::read_to_string(directory.path().join("conventions.toml")).unwrap(),
+        "old\n"
+    );
+}
+
+#[test]
+fn outside_a_worktree_a_config_in_the_working_directory_is_the_target() {
+    let directory = tempfile::tempdir().unwrap();
+    write(
+        directory.path(),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+            ),
+            ("conventions.toml", "old\n"),
+        ],
+    )
+    .unwrap();
+
+    let output = run(directory.path(), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    assert!(
+        fs::read_to_string(directory.path().join("conventions.toml"))
+            .unwrap()
+            .starts_with("# conventions.toml")
+    );
 }
 
 #[test]
@@ -505,7 +676,30 @@ fn config_option_rejects_outside_missing_and_directory_targets() {
     )
     .unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
-    assert!(stderr(&output).contains("it is outside the worktree"));
+    let message = stderr(&output);
+    assert!(
+        message.contains(&format!(
+            "cannot write {}: it is outside the worktree ",
+            outside_target.display()
+        )),
+        "{message}"
+    );
+    assert!(!message.contains("\\\\?\\"), "{message}");
+
+    write(fixture.path(), &[("sub/.keep", "")]).unwrap();
+    let output = run(
+        &fixture.path().join("sub"),
+        &["--init", "--config", "../../outside.toml"],
+    )
+    .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    let message = stderr(&output);
+    assert!(
+        message.contains("cannot write ")
+            && message.contains("outside.toml: it is outside the worktree "),
+        "{message}"
+    );
+    assert!(!message.contains(".."), "{message}");
 
     let output = run(
         fixture.path(),
@@ -518,6 +712,46 @@ fn config_option_rejects_outside_missing_and_directory_targets() {
     let output = run(fixture.path(), &["--init", "--config", "."]).unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stderr(&output).contains("it is a directory"));
+}
+
+#[cfg(unix)]
+#[test]
+fn force_replaces_a_symlink_whose_target_is_outside_the_worktree() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = common::Fixture::init().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_target = outside.path().join("outside.toml");
+    fs::write(&outside_target, "old\n").unwrap();
+    write(
+        fixture.path(),
+        &[(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )],
+    )
+    .unwrap();
+    let link = fixture.path().join("conventions.toml");
+    symlink(&outside_target, &link).unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("it already exists; pass --force to overwrite"));
+
+    let output = run(fixture.path(), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        !fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::read_to_string(&link)
+            .unwrap()
+            .starts_with("# conventions.toml")
+    );
+    assert_eq!(fs::read_to_string(&outside_target).unwrap(), "old\n");
 }
 
 #[test]

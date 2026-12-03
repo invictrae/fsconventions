@@ -145,7 +145,8 @@ fn resolve_target(cwd: &Path, config: Option<&Path>) -> Result<Target, Error> {
         } else {
             cwd.join(config)
         };
-        let label = relative_label(&normalize_lexically(&path), &root);
+        let path = normalize_lexically(&path);
+        let label = relative_label(&path, &root);
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -156,27 +157,20 @@ fn resolve_target(cwd: &Path, config: Option<&Path>) -> Result<Target, Error> {
             )));
         }
         if let Some(worktree) = &worktree {
-            let canonical = if path.exists() {
-                fs::canonicalize(&path).map_err(|source| {
-                    Error::Environment(format!("failed to resolve `{}`: {source}", path.display()))
-                })?
-            } else {
-                let name = path.file_name().ok_or_else(|| {
-                    Error::Config(format!(
-                        "cannot write {}: it is outside the worktree {}",
-                        path.display(),
-                        worktree.display()
+            let name = path.file_name().ok_or_else(|| {
+                Error::Config(format!(
+                    "cannot write {label}: it is outside the worktree {}",
+                    worktree.display()
+                ))
+            })?;
+            let canonical = fs::canonicalize(parent)
+                .map_err(|source| {
+                    Error::Environment(format!(
+                        "failed to resolve `{}`: {source}",
+                        parent.display()
                     ))
-                })?;
-                fs::canonicalize(parent)
-                    .map_err(|source| {
-                        Error::Environment(format!(
-                            "failed to resolve `{}`: {source}",
-                            parent.display()
-                        ))
-                    })?
-                    .join(name)
-            };
+                })?
+                .join(name);
             let canonical_root = fs::canonicalize(worktree).map_err(|source| {
                 Error::Environment(format!(
                     "failed to resolve `{}`: {source}",
@@ -185,9 +179,8 @@ fn resolve_target(cwd: &Path, config: Option<&Path>) -> Result<Target, Error> {
             })?;
             if !canonical.starts_with(&canonical_root) {
                 return Err(Error::Config(format!(
-                    "cannot write {}: it is outside the worktree {}",
-                    path.display(),
-                    canonical_root.display()
+                    "cannot write {label}: it is outside the worktree {}",
+                    worktree.display()
                 )));
             }
         }
