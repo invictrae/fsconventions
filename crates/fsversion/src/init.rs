@@ -541,6 +541,16 @@ fn workspace_lockfile(
     if !root.join(&path).is_file() {
         return None;
     }
+    Some((posix_path(&path), workspace == directory))
+}
+
+fn cargo_lockfile(
+    candidate: &Candidate,
+    root: &Path,
+    workspaces: &HashSet<PathBuf>,
+) -> Option<String> {
+    candidate.cargo_version.as_ref()?;
+    workspace_lockfile(&candidate.directory, root, workspaces, "Cargo.lock").map(|(path, _)| path)
 }
 
 fn npm_lockfile(
@@ -616,15 +626,17 @@ fn template(
                 "\nformat = \"toml\"\nkey = \"package.*.version\"\nwhere = { name = \"{package}\" }\nabsent = [\"source\"]\n",
             );
         }
-        text.push_str("\n[version.packages.dependents]\nmanifest = ");
-        text.push_str(&toml_string(&posix_path(&candidate.manifest)));
-        text.push_str("\nname-key = \"package.name\"\ntables = ");
-        push_array(&mut text, &CARGO_DEPENDENCY_TABLES);
-        text.push_str("requirement = \"cargo\"\n");
-        text.push_str("rename-key = \"package\"\n");
-        text.push_str(
-            "workspace = { table = \"workspace.dependencies\", marker = \"workspace\" }\n",
-        );
+        if let Some((lockfile, is_lockfile_root)) = npm_lockfile(candidate, root, npm_workspaces) {
+            if is_lockfile_root {
+                push_npm_lockfile(&mut text, &lockfile, "version");
+            }
+            push_npm_lockfile(&mut text, &lockfile, "packages[\"{path}\"].version");
+        }
+        if let Some(cargo) = &candidate.cargo {
+            push_cargo_dependents(&mut text, cargo);
+        } else if let Some(npm) = &candidate.npm {
+            push_npm_dependents(&mut text, npm);
+        }
     }
     let mut text = text.trim_end().to_owned();
     text.push('\n');
