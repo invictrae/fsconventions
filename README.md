@@ -6,6 +6,20 @@ A modular suite of Rust tools for Conventional Commits.
 - `fschangelog` writes changelog sections from git history.
 - `fsversion` computes the next version and releases one package.
 
+## Getting started
+
+Run `fsversion --init` once. It detects Cargo and npm packages and writes a `conventions.toml` with version targets, plus lockfile rules and dependents sections when it finds them.
+
+```sh
+fsversion --init
+fsversion --package api --dry-run
+fsversion --package api --changelog --commit --tag
+```
+
+`--init --dry-run` prints the file without writing it. `--init --force` replaces an existing file. If detection misses your layout, declare the package and target by hand using the examples below.
+
+`fsversion` reads the nearest `conventions.toml` from the current directory up to the repository root. `--config PATH` uses a specific file.
+
 ## Configuration
 
 All three tools read one optional `conventions.toml`. A misspelled section or key stops the tool with an error.
@@ -36,74 +50,97 @@ title = "Fixed"
 types = ["fix"]
 ```
 
-Each `[[version.packages]]` entry declares a name, a directory relative to the repository root, and optionally its own manifest and changelog. Names and directories must be unique, and no directory may sit inside another. The directory must exist. A missing directory, a path that points outside the repository, or a repeated name or path stops the tool, and the error names the path that is wrong.
+## Packages
+
+A package is one versioned unit. Declare it with a name and a directory relative to the repository root, then add a version target:
 
 ```toml
 [[version.packages]]
 name = "api"
 path = "crates/api"
-changelog = "crates/api/CHANGELOG.md"
+
+[[version.packages.files]]
+path = "crates/api/Cargo.toml"
+format = "toml"
+key = "package.version"
 ```
 
-With no packages declared there is one package at the repository root.
+Names and paths must be unique, and one package directory cannot sit inside another. The directory must exist. With no packages declared, the repository root is one package. The changelog defaults to `<path>/CHANGELOG.md`. A package can release from tags alone and skip the target.
 
-The nearest `conventions.toml` between the current directory and the repository root is used. `--config PATH` uses that file instead, and the file must be inside the repository.
+`format` is `toml`, `json`, or `regex`. Use `key` for TOML and JSON, or `regex` with one capture group. The file must stay inside the package directory. In a key, `*` matches one entry.
 
-## Rendering changelogs
+### Lockfiles
 
-`fschangelog` prints one Markdown section. By default that section holds the unreleased commits. Pass `--version` to render the release with that version instead.
+A lockfile rule writes this package's version into one entry of a shared lockfile:
 
-```sh
-fschangelog --package api --version 1.2.0 -o crates/api/CHANGELOG.md
+```toml
+[[version.packages.lockfiles]]
+path = "Cargo.lock"
+format = "toml"
+key = "package.*.version"
+where = { name = "{package}" }
+absent = ["source"]
 ```
 
-A commit belongs to a package when it changes a file below that package's declared directory. Render each package into its own changelog file. Nothing is written at the repository root. Once several packages are declared you must pass `--package`, and an unknown name exits 2.
+`where` selects the entry, `absent` skips entries with those fields, and `{package}` is replaced by the package name. The rule must match exactly one entry.
 
-## Releasing a package
+### Dependents
 
-`fsversion` computes one package's next version from its tags and commits, then writes it.
+A dependents section makes `fsversion` report other packages whose requirement the next version would break. It never edits them.
+
+```toml
+[version.packages.dependents]
+manifest = "crates/api/Cargo.toml"
+name-key = "package.name"
+tables = ["dependencies"]
+requirement = "cargo"
+```
+
+`tables` lists the dependency tables to scan. `requirement` is `cargo` or `npm`.
+
+## Releasing
+
+`fsversion` computes the next version from tags and commits, then writes it.
 
 ```sh
 fsversion --package api                  # write version files
-fsversion --package api --changelog      # also insert the changelog section
-fsversion --package api --commit         # also commit the release-owned files
-fsversion --package api --commit --tag   # also create the annotated tag
-fsversion --package api --dry-run --json # check only
+fsversion --package api --changelog      # also update the changelog
+fsversion --package api --commit         # also commit
+fsversion --package api --commit --tag   # also tag
+fsversion --package api --dry-run --json # preview
 ```
 
-It prints `api 1.2.3 -> 1.3.0 (minor)`, `api -> 0.1.0 (minor)` on a first release, or `api: nothing to release`. `--json` prints one object with the plan, `steps`, and `dependents`; `--dry-run` writes nothing.
+Pass `--package` when more than one package is declared. It prints `api 1.2.3 -> 1.3.0 (minor)`, `api -> 0.1.0 (minor)` on a first release, or `api: nothing to release`.
 
-fsversion writes the next version to the manifest and every `[[version.packages.files]]` target. A target is a TOML key, a JSON key, or a regex with one capture group. It trusts the manifest version; if there is no manifest, it trusts the first target. Every target must already hold the tag version or the next one. It also rewrites this package's entry in Cargo.lock and its npm lockfiles, without touching dependency versions. `write-version = false` skips these writes.
-
-`--commit` puts the files this run changed into one commit, `chore(release): api 1.2.3 -> 1.3.0`. A first release commits as `api 0.1.0`. The commit takes its author, committer, and signature from your git config, and runs no hooks.
-
-Everything outside the release files must be clean. The release files are the targets, the lockfiles, and the changelog. fsversion reports a changed release file and commits it when this run stages it. A moved `HEAD` or an existing tag stops the run before it writes anything.
-
-`--tag` creates an annotated tag named by the template with the message `api 1.3.0`, and signs it when `tag.gpgSign` is set. `--tag` requires `--commit`. When a run fails, run the same command again. It skips the commit that exists and finishes the remaining steps.
-
-The current version is the greatest reachable tag matching `[version].tag-template`. A `feat` bumps minor, `fix` patch, and a breaking change major (minor on `0.y.z`); everything else bumps nothing, and reverts cancel their targets.
+A `feat` bumps minor, `fix` patch, and a breaking change major (minor before 1.0). Reverts cancel their target. The tag template and first version live in `[version]`:
 
 ```toml
 [version]
 tag-template = "{package}-v{version}"
 first-version = "0.1.0"
-breaking-pre-1 = "minor"   # or "major": 1.0.0 for a 0.x break
-
-[version.type-bumps]
-security = "patch"         # minor, patch, or none; breaking still wins
 ```
 
-Not a repository, a detached `HEAD`, an unfinished merge/rebase/cherry-pick/revert, or an unparsable or duplicated tag exits 1.
+The worktree must be clean outside the files this run writes. `--tag` requires `--commit`. If a run fails, run it again; completed steps are skipped.
 
-## Linting commit messages
+## Changelogs
 
-Pass the message with `-m MESSAGE`, from a file with `--edit FILE`, or on stdin. If there is no message and stdin is a terminal, it exits 2.
+`fschangelog` prints one release section from git history:
+
+```sh
+fschangelog --package api --version 1.2.0 -o crates/api/CHANGELOG.md
+```
+
+Without `--version` it renders unreleased commits. The section collects commits that change a file under the package directory. Pass `--package` when several packages are declared.
+
+## Commit messages
+
+`fscommit` checks a message from `-m`, `--edit FILE`, or stdin:
 
 ```sh
 fscommit --edit "$1"
 ```
 
-A clean message prints nothing and exits 0. Problems print one line each and exit 1. `--edit` drops comment lines and everything after the scissors line. Other failures exit 2 for a bad command or config, or 3 when a file cannot be read.
+A clean message prints nothing and exits 0. Problems print one line each and exit 1. Bad arguments or config exit 2; unreadable files exit 3.
 
 ## License
 
