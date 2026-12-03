@@ -62,6 +62,7 @@ fn a_cargo_workspace_writes_a_parsable_config() {
     let output = run(fixture.path(), &["--init"]).unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stderr(&output).contains("wrote conventions.toml"));
+    assert!(!stderr(&output).contains("Ecosystems"));
 
     let parsed = config(fixture.path()).unwrap();
     assert_eq!(parsed.version.packages.len(), 2);

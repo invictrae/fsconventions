@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -32,7 +32,9 @@ struct Target {
     root: PathBuf,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+const ECOSYSTEMS: [Kind; 2] = [Kind::Cargo, Kind::Npm];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Cargo,
     Npm,
@@ -45,8 +47,19 @@ impl Kind {
             Self::Npm => "npm",
         }
     }
+
+    fn from_number(number: u8) -> Option<Self> {
+        ecosystems()
+            .find(|(value, _)| *value == number)
+            .map(|(_, kind)| kind)
+    }
 }
 
+fn ecosystems() -> impl Iterator<Item = (u8, Kind)> {
+    (1u8..).zip(ECOSYSTEMS)
+}
+
+#[derive(Clone)]
 struct Manifest {
     kind: Kind,
     path: PathBuf,
@@ -74,9 +87,17 @@ impl Candidate {
             .or(self.npm.as_deref())
             .unwrap_or_else(|| Path::new(""))
     }
+
+    const fn has_manifest(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Cargo => self.cargo.is_some(),
+            Kind::Npm => self.npm.is_some(),
+        }
+    }
 }
 
 struct Scan {
+    manifests: Vec<Manifest>,
     candidates: Vec<Candidate>,
     notes: Vec<String>,
     cargo_workspaces: HashSet<PathBuf>,
@@ -107,15 +128,49 @@ pub fn run(cwd: &Path, config: Option<&Path>, force: bool, dry_run: bool) -> Res
 
     let scan = scan(&target.root)?;
     print_detected(&scan.candidates);
+    let interactive = io::stdin().is_terminal();
+    if interactive && scan.candidates.is_empty() {
+        eprintln!("No Cargo.toml or package.json found.");
+        eprintln!();
+    }
     for note in &scan.notes {
         eprintln!("{note}");
     }
 
-    if scan.candidates.is_empty() {
+    let detected = detected_kinds(&scan.candidates);
+    let selection = if interactive {
+        prompt(&detected)?
+    } else {
+        Some(detected.clone())
+    };
+    let Some(selection) = selection else {
+        eprintln!("nothing written");
+        return Ok(());
+    };
+    if !interactive && detected.is_empty() {
         eprintln!("No Cargo.toml or package.json found; nothing written.");
         return Ok(());
     }
-    let packages = scan.candidates;
+    for kind in ECOSYSTEMS {
+        if selection.contains(&kind) && !detected.contains(&kind) {
+            let label = kind.label();
+            eprintln!("no {label} manifests found; no {label} package written");
+        }
+    }
+
+    let selected: Vec<Manifest> = scan
+        .manifests
+        .iter()
+        .filter(|manifest| selection.contains(&manifest.kind))
+        .cloned()
+        .collect();
+    let mut filtered_notes = Vec::new();
+    let packages = group(&selected, &mut filtered_notes);
+    for note in &filtered_notes {
+        if !scan.notes.contains(note) {
+            eprintln!("{note}");
+        }
+    }
 
     validate(&packages, &target.label)?;
     let text = template(
@@ -261,8 +316,9 @@ fn scan(root: &Path) -> Result<Scan, Error> {
     }
 
     let mut notes = Vec::new();
-    let candidates = group(parsed, &mut notes);
+    let candidates = group(&parsed, &mut notes);
     Ok(Scan {
+        manifests: parsed,
         candidates,
         notes,
         cargo_workspaces,
@@ -351,13 +407,13 @@ fn scan_manifest(
     Ok(())
 }
 
-fn group(manifests: Vec<Manifest>, notes: &mut Vec<String>) -> Vec<Candidate> {
+fn group(manifests: &[Manifest], notes: &mut Vec<String>) -> Vec<Candidate> {
     let mut directories: BTreeMap<PathBuf, Vec<Manifest>> = BTreeMap::new();
     for manifest in manifests {
         directories
             .entry(manifest.directory.clone())
             .or_default()
-            .push(manifest);
+            .push(manifest.clone());
     }
 
     let mut candidates = Vec::new();
@@ -434,6 +490,80 @@ fn print_detected(candidates: &[Candidate]) {
         }
     }
     eprintln!();
+}
+
+fn detected_kinds(candidates: &[Candidate]) -> Vec<Kind> {
+    ECOSYSTEMS
+        .into_iter()
+        .filter(|kind| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.has_manifest(*kind))
+        })
+        .collect()
+}
+
+fn prompt(detected: &[Kind]) -> Result<Option<Vec<Kind>>, Error> {
+    let label = if detected.is_empty() {
+        "none".to_owned()
+    } else {
+        ecosystems()
+            .filter(|(_, kind)| detected.contains(kind))
+            .map(|(number, _)| number.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    eprintln!("Ecosystems [{label}]:");
+    for (number, kind) in ecosystems() {
+        if detected.contains(&kind) {
+            eprintln!("  {number}. {:<6} (detected)", kind.label());
+        } else {
+            eprintln!("  {number}. {}", kind.label());
+        }
+    }
+    eprint!("> ");
+    io::stderr()
+        .flush()
+        .map_err(|source| Error::Environment(format!("failed to write the prompt: {source}")))?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|source| Error::Environment(format!("failed to read the selection: {source}")))?;
+    parse_selection(&line, detected)
+}
+
+fn parse_selection(input: &str, detected: &[Kind]) -> Result<Option<Vec<Kind>>, Error> {
+    let input = input.trim();
+    if input == "q" {
+        return Ok(None);
+    }
+    if input.is_empty() {
+        return Ok(if detected.is_empty() {
+            None
+        } else {
+            Some(detected.to_vec())
+        });
+    }
+    let mut requested = Vec::new();
+    for part in input.split(',') {
+        let number = part
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| invalid_selection(input))?;
+        requested.push(Kind::from_number(number).ok_or_else(|| invalid_selection(input))?);
+    }
+    Ok(Some(
+        ECOSYSTEMS
+            .into_iter()
+            .filter(|kind| requested.contains(kind))
+            .collect(),
+    ))
+}
+
+fn invalid_selection(input: &str) -> Error {
+    Error::Config(format!(
+        "invalid selection `{input}`; expected comma-separated numbers or `q`"
+    ))
 }
 
 fn valid_name(name: &str) -> bool {
@@ -714,5 +844,45 @@ mod tests {
         let config = fsconventions::Config::from_toml(&text).unwrap();
         assert_eq!(config.version.tag_template, "v{version}");
         assert_eq!(config.version.packages.len(), 0);
+    }
+
+    #[test]
+    fn an_empty_selection_accepts_the_detected_set() {
+        assert_eq!(
+            parse_selection("\n", &[Kind::Cargo, Kind::Npm])
+                .ok()
+                .flatten(),
+            Some(vec![Kind::Cargo, Kind::Npm])
+        );
+    }
+
+    #[test]
+    fn a_comma_separated_selection_narrows_the_set() {
+        assert_eq!(
+            parse_selection("2\n", &[Kind::Cargo, Kind::Npm])
+                .ok()
+                .flatten(),
+            Some(vec![Kind::Npm])
+        );
+        assert_eq!(
+            parse_selection("2, 1", &[]).ok().flatten(),
+            Some(vec![Kind::Cargo, Kind::Npm])
+        );
+    }
+
+    #[test]
+    fn q_and_an_empty_selection_with_nothing_detected_abort() {
+        assert!(parse_selection("q\n", &[Kind::Cargo]).unwrap().is_none());
+        assert!(parse_selection("", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unknown_selection_is_an_error() {
+        let error = parse_selection("3", &[Kind::Cargo]).unwrap_err();
+        assert_eq!(error.code(), 2);
+        assert_eq!(
+            error.to_string(),
+            "invalid selection `3`; expected comma-separated numbers or `q`"
+        );
     }
 }
