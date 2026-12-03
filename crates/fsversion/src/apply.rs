@@ -101,6 +101,12 @@ struct Resolved {
     lockfiles: Vec<LockfileTarget>,
 }
 
+/// Every path the planned steps write, and their slash-normalized form.
+struct WrittenPaths {
+    staged: Vec<PathBuf>,
+    owned: BTreeSet<String>,
+}
+
 struct ChangelogPlan {
     path: PathBuf,
     relative: PathBuf,
@@ -255,20 +261,19 @@ fn validate(
     if plan.steps.contains(&Step::Tag) {
         check_existing_tag(repository, plan)?;
     }
-    let owned = owned_paths(loaded, package, &resolved);
+    let written = written_paths(plan, package, &resolved);
     let needs_git = plan
         .steps
         .iter()
         .any(|step| matches!(step, Step::Commit | Step::Tag));
     if needs_git {
-        check_dirty(repository, &owned, report)?;
+        check_dirty(repository, &written.owned, report)?;
     }
     let changelog = if plan.steps.contains(&Step::Changelog) {
         Some(prepare_changelog(repository, loaded, package, plan, next)?)
     } else {
         None
     };
-    let staged = staged_paths(&resolved, changelog.as_ref(), loaded);
     let mut commit = None;
     let mut tag = None;
     if needs_git {
@@ -276,7 +281,7 @@ fn validate(
         check_head(writer, plan)?;
         if plan.steps.contains(&Step::Commit) {
             commit = Some(prepare_commit(writer)?);
-            check_staged(writer, &owned)?;
+            check_staged(writer, &written.owned)?;
         }
         if plan.steps.contains(&Step::Tag) {
             tag = Some(prepare_tag(writer)?);
@@ -285,7 +290,7 @@ fn validate(
     Ok(Validated {
         resolved,
         changelog,
-        staged,
+        staged: written.staged,
         commit,
         tag,
     })
@@ -669,23 +674,24 @@ fn check_dirty(
     )))
 }
 
-fn owned_paths(
-    loaded: &LoadedConfig,
-    package: &ResolvedPackage,
-    resolved: &Resolved,
-) -> BTreeSet<String> {
-    let mut owned: BTreeSet<String> = resolved
-        .targets
-        .iter()
-        .map(|target| slash(&target.relative))
-        .collect();
-    if loaded.config.version.write_version {
-        for rule in &resolved.lockfiles {
-            owned.insert(slash(&rule.relative));
-        }
+fn written_paths(plan: &Plan, package: &ResolvedPackage, resolved: &Resolved) -> WrittenPaths {
+    let mut staged = Vec::new();
+    if plan.steps.contains(&Step::Version) {
+        staged.extend(
+            resolved
+                .targets
+                .iter()
+                .map(|target| target.relative.clone()),
+        );
+        staged.extend(resolved.lockfiles.iter().map(|rule| rule.relative.clone()));
     }
-    owned.insert(slash(&changelog_path(package)));
-    owned
+    if plan.steps.contains(&Step::Changelog) {
+        staged.push(changelog_path(package));
+    }
+    staged.sort();
+    staged.dedup();
+    let owned = staged.iter().map(|path| slash(path)).collect();
+    WrittenPaths { staged, owned }
 }
 
 fn changelog_path(package: &ResolvedPackage) -> PathBuf {
@@ -749,29 +755,6 @@ fn run_commit(
     refresh_index(writer, tree)?;
     report(&format!("committed {}", short(&id)));
     Ok(())
-}
-
-fn staged_paths(
-    resolved: &Resolved,
-    changelog: Option<&ChangelogPlan>,
-    loaded: &LoadedConfig,
-) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if loaded.config.version.write_version {
-        paths.extend(
-            resolved
-                .targets
-                .iter()
-                .map(|target| target.relative.clone()),
-        );
-        paths.extend(resolved.lockfiles.iter().map(|rule| rule.relative.clone()));
-    }
-    if let Some(changelog) = changelog {
-        paths.push(changelog.relative.clone());
-    }
-    paths.sort();
-    paths.dedup();
-    paths
 }
 
 fn build_tree(

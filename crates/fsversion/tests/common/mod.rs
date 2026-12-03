@@ -108,6 +108,23 @@ impl Fixture {
         Ok(id.to_string())
     }
 
+    /// Stages `content` as the blob at `path` without touching the worktree.
+    pub fn stage(&self, path: &str, content: &str) -> Result<(), Box<dyn Error>> {
+        let mut index = self.repo.index_from_tree(&self.repo.head_tree()?.id)?;
+        let blob = self.repo.write_blob(content)?.detach();
+        let position = index
+            .entry_index_by_path(BStr::new(path))
+            .map_err(|_| "missing index entry")?;
+        let entry = index
+            .entries_mut()
+            .get_mut(position)
+            .ok_or("missing index entry")?;
+        entry.id = blob;
+        index.remove_tree();
+        index.write(gix::index::write::Options::default())?;
+        Ok(())
+    }
+
     /// Tags the current `HEAD` with an annotated tag.
     pub fn tag(&self, name: &str, seconds: i64) -> Result<(), Box<dyn Error>> {
         let target = self.head.ok_or("fixture has no commit")?;
