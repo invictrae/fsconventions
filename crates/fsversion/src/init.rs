@@ -527,17 +527,19 @@ fn grouping_error(target: &str, message: &str) -> Error {
     Error::Repository(format!("cannot write {target}: {message}"))
 }
 
-fn lockfile(candidate: &Candidate, root: &Path, workspaces: &HashSet<PathBuf>) -> Option<String> {
-    let workspace = candidate
-        .directory
+fn workspace_lockfile(
+    directory: &Path,
+    root: &Path,
+    workspaces: &HashSet<PathBuf>,
+    name: &str,
+) -> Option<(String, bool)> {
+    let workspace = directory
         .ancestors()
         .find(|ancestor| workspaces.contains(*ancestor))
-        .unwrap_or(&candidate.directory);
-    let path = workspace.join("Cargo.lock");
-    if root.join(&path).is_file() {
-        Some(posix_path(&path))
-    } else {
-        None
+        .unwrap_or(directory);
+    let path = workspace.join(name);
+    if !root.join(&path).is_file() {
+        return None;
     }
 }
 
