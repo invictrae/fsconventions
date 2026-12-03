@@ -1,6 +1,6 @@
-//! Generates a `conventions.toml` from detected Cargo packages.
+//! Generates a `conventions.toml` from detected Cargo and npm packages.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
@@ -19,22 +19,68 @@ const CARGO_DEPENDENCY_TABLES: [&str; 6] = [
     "target.*.build-dependencies",
 ];
 
+const NPM_DEPENDENCY_TABLES: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+];
+
 struct Target {
     path: PathBuf,
     label: String,
     root: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Cargo,
+    Npm,
+}
+
+impl Kind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Npm => "npm",
+        }
+    }
+}
+
+struct Manifest {
+    kind: Kind,
+    path: PathBuf,
+    directory: PathBuf,
+    name: Option<String>,
+    version: Option<String>,
+    inherited: bool,
+    workspace_root: bool,
+}
+
 struct Candidate {
     name: String,
+    name_manifest: PathBuf,
     directory: PathBuf,
-    manifest: PathBuf,
+    cargo: Option<PathBuf>,
+    npm: Option<PathBuf>,
+    cargo_version: Option<String>,
+    npm_version: Option<String>,
+}
+
+impl Candidate {
+    fn primary_manifest(&self) -> &Path {
+        self.cargo
+            .as_deref()
+            .or(self.npm.as_deref())
+            .unwrap_or_else(|| Path::new(""))
+    }
 }
 
 struct Scan {
     candidates: Vec<Candidate>,
     notes: Vec<String>,
-    workspaces: HashSet<PathBuf>,
+    cargo_workspaces: HashSet<PathBuf>,
+    npm_workspaces: HashSet<PathBuf>,
 }
 
 /// Writes a generated config, or prints it under `dry_run`.
@@ -72,7 +118,12 @@ pub fn run(cwd: &Path, config: Option<&Path>, force: bool, dry_run: bool) -> Res
     let packages = scan.candidates;
 
     validate(&packages, &target.label)?;
-    let text = template(&packages, &target.root, &scan.workspaces);
+    let text = template(
+        &packages,
+        &target.root,
+        &scan.cargo_workspaces,
+        &scan.npm_workspaces,
+    );
     if dry_run {
         print!("{text}");
         io::stdout().flush().map_err(|source| {
@@ -189,7 +240,8 @@ fn scan(root: &Path) -> Result<Scan, Error> {
         let entry = entry.map_err(|error| {
             Error::Environment(format!("failed to walk `{}`: {error}", root.display()))
         })?;
-        if entry.file_name() != OsStr::new("Cargo.toml") {
+        let name = entry.file_name();
+        if name != OsStr::new("Cargo.toml") && name != OsStr::new("package.json") {
             continue;
         }
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -202,66 +254,177 @@ fn scan(root: &Path) -> Result<Scan, Error> {
     }
     manifests.sort();
 
-    let mut scan = Scan {
-        candidates: Vec::new(),
-        notes: Vec::new(),
-        workspaces: HashSet::new(),
-    };
+    let mut cargo_workspaces = HashSet::new();
+    let mut npm_workspaces = HashSet::new();
+    let mut parsed = Vec::new();
     for manifest in manifests {
-        scan_manifest(root, &manifest, &mut scan)?;
+        scan_manifest(
+            root,
+            &manifest,
+            &mut parsed,
+            &mut cargo_workspaces,
+            &mut npm_workspaces,
+        )?;
     }
-    Ok(scan)
+
+    let mut notes = Vec::new();
+    let candidates = group(parsed, &mut notes);
+    Ok(Scan {
+        candidates,
+        notes,
+        cargo_workspaces,
+        npm_workspaces,
+    })
 }
 
-fn scan_manifest(root: &Path, manifest: &Path, scan: &mut Scan) -> Result<(), Error> {
+fn scan_manifest(
+    root: &Path,
+    manifest: &Path,
+    parsed: &mut Vec<Manifest>,
+    cargo_workspaces: &mut HashSet<PathBuf>,
+    npm_workspaces: &mut HashSet<PathBuf>,
+) -> Result<(), Error> {
     let text = fs::read_to_string(root.join(manifest)).map_err(|source| {
         Error::Environment(format!("failed to read `{}`: {source}", manifest.display()))
     })?;
+    let directory = manifest
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    if manifest.file_name() == Some(OsStr::new("package.json")) {
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            Error::Repository(format!(
+                "`{}` is not valid JSON: {error}",
+                manifest.display()
+            ))
+        })?;
+        let Some(table) = value.as_object() else {
+            return Ok(());
+        };
+        let workspace_root = table.contains_key("workspaces");
+        if workspace_root {
+            npm_workspaces.insert(directory.clone());
+        }
+        parsed.push(Manifest {
+            kind: Kind::Npm,
+            path: manifest.to_path_buf(),
+            directory,
+            name: table
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            version: table
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            inherited: false,
+            workspace_root,
+        });
+        return Ok(());
+    }
+
     let table: toml::Table = toml::from_str(&text).map_err(|error| {
         Error::Repository(format!(
             "`{}` is not valid TOML: {error}",
             manifest.display()
         ))
     })?;
-    let directory = manifest
-        .parent()
-        .map_or_else(PathBuf::new, Path::to_path_buf);
     if table.get("workspace").is_some_and(toml::Value::is_table) {
-        scan.workspaces.insert(directory.clone());
+        cargo_workspaces.insert(directory.clone());
     }
     let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
         return Ok(());
     };
-    let Some(name) = package.get("name").and_then(toml::Value::as_str) else {
-        scan.notes
-            .push(format!("skipped {}: no package.name", posix_path(manifest)));
-        return Ok(());
-    };
-    match package.get("version") {
-        Some(toml::Value::String(_)) => {}
+    let (version, inherited) = match package.get("version") {
+        Some(toml::Value::String(version)) => (Some(version.clone()), false),
         Some(toml::Value::Table(version))
             if version.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
         {
-            scan.notes.push(format!(
-                "skipped {}: version is inherited from the workspace; declare an explicit version",
-                posix_path(manifest)
-            ));
-            return Ok(());
+            (None, true)
         }
-        _ => {
-            scan.notes.push(format!(
-                "skipped {}: no package.version",
-                posix_path(manifest)
-            ));
-            return Ok(());
-        }
-    }
-    scan.candidates.push(Candidate {
-        name: name.to_owned(),
+        _ => (None, false),
+    };
+    parsed.push(Manifest {
+        kind: Kind::Cargo,
+        path: manifest.to_path_buf(),
         directory,
-        manifest: manifest.to_path_buf(),
+        name: package
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
+        version,
+        inherited,
+        workspace_root: false,
     });
     Ok(())
+}
+
+fn group(manifests: Vec<Manifest>, notes: &mut Vec<String>) -> Vec<Candidate> {
+    let mut directories: BTreeMap<PathBuf, Vec<Manifest>> = BTreeMap::new();
+    for manifest in manifests {
+        directories
+            .entry(manifest.directory.clone())
+            .or_default()
+            .push(manifest);
+    }
+
+    let mut candidates = Vec::new();
+    for (directory, group) in directories {
+        let cargo = group.iter().find(|manifest| manifest.kind == Kind::Cargo);
+        let npm = group.iter().find(|manifest| manifest.kind == Kind::Npm);
+        let name_source = cargo
+            .filter(|manifest| manifest.name.is_some())
+            .or_else(|| npm.filter(|manifest| manifest.name.is_some()));
+        let cargo_version = cargo.and_then(|manifest| manifest.version.clone());
+        let npm_version = npm.and_then(|manifest| manifest.version.clone());
+        let has_version = cargo_version.is_some() || npm_version.is_some();
+        if name_source.is_none() || !has_version {
+            for manifest in &group {
+                push_skip_note(manifest, notes);
+            }
+            continue;
+        }
+        let Some(name) = name_source.and_then(|manifest| manifest.name.clone()) else {
+            continue;
+        };
+        let name_manifest = name_source.map_or_else(PathBuf::new, |manifest| manifest.path.clone());
+        candidates.push(Candidate {
+            name,
+            name_manifest,
+            directory,
+            cargo: cargo.map(|manifest| manifest.path.clone()),
+            npm: npm.map(|manifest| manifest.path.clone()),
+            cargo_version,
+            npm_version,
+        });
+    }
+    candidates
+}
+
+fn push_skip_note(manifest: &Manifest, notes: &mut Vec<String>) {
+    let path = posix_path(&manifest.path);
+    match manifest.kind {
+        Kind::Cargo => {
+            if manifest.name.is_none() {
+                notes.push(format!("skipped {path}: no package.name"));
+            } else if manifest.inherited {
+                notes.push(format!(
+                    "skipped {path}: version is inherited from the workspace; declare an explicit version"
+                ));
+            } else if manifest.version.is_none() {
+                notes.push(format!("skipped {path}: no package.version"));
+            }
+        }
+        Kind::Npm => {
+            if manifest.workspace_root && manifest.version.is_none() {
+                return;
+            }
+            if manifest.name.is_none() {
+                notes.push(format!("skipped {path}: no name"));
+            } else if manifest.version.is_none() {
+                notes.push(format!("skipped {path}: no version"));
+            }
+        }
+    }
 }
 
 fn print_detected(candidates: &[Candidate]) {
@@ -270,7 +433,12 @@ fn print_detected(candidates: &[Candidate]) {
     }
     eprintln!("Detected manifests:");
     for candidate in candidates {
-        eprintln!("  cargo  {}", posix_path(&candidate.manifest));
+        if let Some(cargo) = &candidate.cargo {
+            eprintln!("  {:<6} {}", Kind::Cargo.label(), posix_path(cargo));
+        }
+        if let Some(npm) = &candidate.npm {
+            eprintln!("  {:<6} {}", Kind::Npm.label(), posix_path(npm));
+        }
     }
     eprintln!();
 }
@@ -296,7 +464,21 @@ fn validate(candidates: &[Candidate], target: &str) -> Result<(), Error> {
                 &format!(
                     "package name `{}` from `{}` must match `^[a-z0-9][a-z0-9._-]*$`; rename it or configure manually",
                     candidate.name,
-                    posix_path(&candidate.manifest)
+                    posix_path(&candidate.name_manifest)
+                ),
+            ));
+        }
+        if let (Some(cargo), Some(npm)) = (&candidate.cargo_version, &candidate.npm_version)
+            && cargo != npm
+        {
+            let cargo_manifest = candidate.cargo.as_deref().unwrap_or_else(|| Path::new(""));
+            let npm_manifest = candidate.npm.as_deref().unwrap_or_else(|| Path::new(""));
+            return Err(grouping_error(
+                target,
+                &format!(
+                    "`{}` and `{}` declare different versions ({cargo} and {npm}); align them or configure manually",
+                    posix_path(cargo_manifest),
+                    posix_path(npm_manifest)
                 ),
             ));
         }
@@ -312,8 +494,8 @@ fn validate(candidates: &[Candidate], target: &str) -> Result<(), Error> {
                 &format!(
                     "package name `{}` is declared by both `{}` and `{}`; rename one or configure manually",
                     candidate.name,
-                    posix_path(&previous.manifest),
-                    posix_path(&candidate.manifest)
+                    posix_path(&previous.name_manifest),
+                    posix_path(&candidate.name_manifest)
                 ),
             ));
         }
@@ -332,8 +514,8 @@ fn validate(candidates: &[Candidate], target: &str) -> Result<(), Error> {
                 target,
                 &format!(
                     "`{}` is nested inside `{}`{root}; the config forbids nested package paths",
-                    posix_path(&child.manifest),
-                    posix_path(&parent.manifest)
+                    posix_path(child.primary_manifest()),
+                    posix_path(parent.primary_manifest())
                 ),
             ));
         }
@@ -359,7 +541,21 @@ fn lockfile(candidate: &Candidate, root: &Path, workspaces: &HashSet<PathBuf>) -
     }
 }
 
-fn template(candidates: &[Candidate], root: &Path, workspaces: &HashSet<PathBuf>) -> String {
+fn npm_lockfile(
+    candidate: &Candidate,
+    root: &Path,
+    workspaces: &HashSet<PathBuf>,
+) -> Option<(String, bool)> {
+    candidate.npm_version.as_ref()?;
+    workspace_lockfile(&candidate.directory, root, workspaces, "package-lock.json")
+}
+
+fn template(
+    candidates: &[Candidate],
+    root: &Path,
+    cargo_workspaces: &HashSet<PathBuf>,
+    npm_workspaces: &HashSet<PathBuf>,
+) -> String {
     let mut text = String::new();
     text.push_str("# conventions.toml, generated by `fsversion --init`.\n");
     text.push_str("# Unknown sections and keys are errors.\n\n");
@@ -400,10 +596,18 @@ fn template(candidates: &[Candidate], root: &Path, workspaces: &HashSet<PathBuf>
         text.push_str(&toml_string(&candidate.name));
         text.push_str("\npath = ");
         text.push_str(&toml_string(&posix_path(&candidate.directory)));
-        text.push_str("\n\n[[version.packages.files]]\npath = ");
-        text.push_str(&toml_string(&posix_path(&candidate.manifest)));
-        text.push_str("\nformat = \"toml\"\nkey = \"package.version\"\n");
-        if let Some(lockfile) = lockfile(candidate, root, workspaces) {
+        text.push('\n');
+        if let Some(cargo) = &candidate.cargo
+            && candidate.cargo_version.is_some()
+        {
+            push_target(&mut text, cargo, "toml", "package.version");
+        }
+        if let Some(npm) = &candidate.npm
+            && candidate.npm_version.is_some()
+        {
+            push_target(&mut text, npm, "json", "version");
+        }
+        if let Some(lockfile) = cargo_lockfile(candidate, root, cargo_workspaces) {
             text.push_str("\n[[version.packages.lockfiles]]\npath = ");
             text.push_str(&toml_string(&lockfile));
             text.push_str(
@@ -423,6 +627,47 @@ fn template(candidates: &[Candidate], root: &Path, workspaces: &HashSet<PathBuf>
     let mut text = text.trim_end().to_owned();
     text.push('\n');
     text
+}
+
+fn push_target(text: &mut String, path: &Path, format: &str, key: &str) {
+    text.push_str("\n[[version.packages.files]]\npath = ");
+    text.push_str(&toml_string(&posix_path(path)));
+    text.push_str("\nformat = \"");
+    text.push_str(format);
+    text.push_str("\"\nkey = ");
+    text.push_str(&toml_string(key));
+    text.push('\n');
+}
+
+fn push_npm_lockfile(text: &mut String, lockfile: &str, key: &str) {
+    text.push_str("\n[[version.packages.lockfiles]]\npath = ");
+    text.push_str(&toml_string(lockfile));
+    text.push_str("\nformat = \"json\"\nkey = ");
+    text.push_str(&toml_string(key));
+    text.push('\n');
+}
+
+fn push_cargo_dependents(text: &mut String, manifest: &Path) {
+    text.push_str("\n[version.packages.dependents]\nmanifest = ");
+    text.push_str(&toml_string(&posix_path(manifest)));
+    text.push_str("\nname-key = \"package.name\"\ntables = ");
+    push_array(text, &CARGO_DEPENDENCY_TABLES);
+    text.push_str("requirement = \"cargo\"\n");
+    text.push_str("rename-key = \"package\"\n");
+    text.push_str("workspace = { table = \"workspace.dependencies\", marker = \"workspace\" }\n");
+}
+
+fn push_npm_dependents(text: &mut String, manifest: &Path) {
+    text.push_str("\n[version.packages.dependents]\nmanifest = ");
+    text.push_str(&toml_string(&posix_path(manifest)));
+    text.push_str("\nname-key = \"name\"\ntables = [");
+    for (index, table) in NPM_DEPENDENCY_TABLES.iter().enumerate() {
+        if index != 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&toml_string(table));
+    }
+    text.push_str("]\nrequirement = \"npm\"\n");
 }
 
 fn push_array(text: &mut String, values: &[&str]) {
@@ -458,7 +703,7 @@ mod tests {
 
     #[test]
     fn an_empty_package_list_still_writes_a_parsable_config() {
-        let text = template(&[], Path::new(""), &HashSet::new());
+        let text = template(&[], Path::new(""), &HashSet::new(), &HashSet::new());
         let config = fsconventions::Config::from_toml(&text).unwrap();
         assert_eq!(config.version.tag_template, "v{version}");
         assert_eq!(config.version.packages.len(), 0);
