@@ -79,3 +79,23 @@ jobs:
             echo "$tree" >&2
             exit 1
           fi
+
+  commits:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p fscommit --locked
+      - name: Lint pull request commits
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for sha in $(git rev-list "$BASE_SHA..$HEAD_SHA"); do
+            git show -s --format=%B "$sha" | target/debug/fscommit
+          done
