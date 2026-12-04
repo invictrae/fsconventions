@@ -1,6 +1,6 @@
 [package]
 name = "fsconventions"
-version = "0.1.0"
+version = "0.1.1"
 description = "Shared commit grammar, bump policy, tag templates, config, and diagnostics for the fsconventions suite."
 readme = "README.md"
 keywords = ["conventional-commits", "commit-message", "changelog", "semver", "configuration"]
