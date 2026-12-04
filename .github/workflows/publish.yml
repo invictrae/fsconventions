@@ -12,6 +12,9 @@ permissions:
 jobs:
   publish:
     if: github.event_name == 'push'
+    permissions:
+      contents: write
+      id-token: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -49,9 +52,47 @@ jobs:
         id: auth
 
       - name: Publish
-        run: cargo publish -p "${{ steps.tag.outputs.crate }}"
+        shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          CRATE: ${{ steps.tag.outputs.crate }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          if curl -fsSL -A fsconventions-publish \
+            "https://crates.io/api/v1/crates/$CRATE/$VERSION" >/dev/null; then
+            echo "$CRATE $VERSION is already on crates.io"
+          else
+            cargo publish -p "$CRATE"
+          fi
+
+      - name: Create GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRATE: ${{ steps.tag.outputs.crate }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+            exit 0
+          fi
+          manifest=$(cargo metadata --format-version 1 --no-deps |
+            jq -r --arg crate "$CRATE" '.packages[] | select(.name == $crate) | .manifest_path')
+          changelog="$(dirname "$manifest")/CHANGELOG.md"
+          notes=""
+          if [ -f "$changelog" ]; then
+            notes=$(awk -v ver="$VERSION" '
+              index($0, "## [" ver "]") == 1 { found = 1; next }
+              found && index($0, "## [") == 1 { exit }
+              found { print }
+            ' "$changelog")
+          fi
+          if [ -z "$notes" ]; then
+            gh release create "$TAG" --title "$CRATE $VERSION" --generate-notes
+          else
+            gh release create "$TAG" --title "$CRATE $VERSION" --notes "$notes"
+          fi
 
   auth-check:
     if: github.event_name == 'workflow_dispatch'
