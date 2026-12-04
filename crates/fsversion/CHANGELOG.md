@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.1.0] - 2026-12-04
 
 ### Added
 
@@ -32,3 +32,4 @@
 - resolve release identity before writing ([`680b46c`](https://github.com/invictrae/fsconventions/commit/680b46c9a59c7ec6428f7f1210829ef97fccde6d))
 - preserve comments and resume partial version writes ([`b43a75a`](https://github.com/invictrae/fsconventions/commit/b43a75adbbed20e40fd58b630899a580e4781c2b))
 - report unmatched reverts ([`626203f`](https://github.com/invictrae/fsconventions/commit/626203fd9e8c1abcf4ac555ea8a8435d4a5c5d05))
+
