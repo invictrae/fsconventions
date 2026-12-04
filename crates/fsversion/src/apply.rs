@@ -1238,19 +1238,3 @@ fn read_text(path: &Path, relative: &Path) -> Result<String, Error> {
         ))),
     }
 }
-
-pub(crate) fn lookup_json<'a>(
-    value: &'a serde_json::Value,
-    key: &str,
-) -> Option<&'a serde_json::Value> {
-    let mut segments = key.split('.');
-    let mut value = value.as_object()?.get(segments.next()?)?;
-    for segment in segments {
-        value = value.as_object()?.get(segment)?;
-    }
-    Some(value)
-}
-
-pub(crate) fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
-    path.strip_prefix(root).unwrap_or(path)
-}

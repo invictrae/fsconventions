@@ -219,6 +219,51 @@ fn a_rejecting_edge_prints_one_line() {
 }
 
 #[test]
+fn a_quoted_table_key_finds_the_dependency() {
+    let mut fixture = common::Fixture::init().unwrap();
+    let web = "[[version.packages]]\nname = \"web\"\npath = \"crates/web\"\n\n[version.packages.dependents]\nmanifest = \"crates/web/Cargo.toml\"\nname-key = \"package.name\"\ntables = ['dependencies[\"demo.api\"]']\nrequirement = \"cargo\"\n";
+    let config = config(&[cargo("api", "crates/api"), web.to_owned()]);
+    fixture
+        .commit_files(
+            "chore: start\n",
+            1,
+            &[
+                ("conventions.toml", config.as_str()),
+                (
+                    "crates/api/Cargo.toml",
+                    "[package]\nname = \"demo-api\"\nversion = \"1.0.0\"\n",
+                ),
+                ("crates/api/src/lib.rs", "pub fn a() {}\n"),
+                (
+                    "crates/web/Cargo.toml",
+                    "[package]\nname = \"web\"\nversion = \"1.0.0\"\n\n[dependencies.\"demo.api\"]\ndemo-api = { path = \"../api\", version = \"=1.0.0\" }\n",
+                ),
+                ("crates/web/src/lib.rs", "pub fn w() {}\n"),
+            ],
+        )
+        .unwrap();
+    fixture.tag("api-v1.0.0", 1).unwrap();
+    fixture
+        .commit_files(
+            "feat(api): grow\n",
+            2,
+            &[("crates/api/src/lib.rs", "pub fn a() {}\npub fn b() {}\n")],
+        )
+        .unwrap();
+
+    let output = run(fixture.path(), &["--package", "api", "--dry-run"]).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        warnings(&output),
+        [
+            "warning: web crates/web/Cargo.toml: dependencies.demo.api.demo-api =1.0.0 excludes 1.1.0"
+        ],
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn json_mirrors_the_edges() {
     let mut fixture = common::Fixture::init().unwrap();
     let config = config(&[cargo("api", "crates/api"), cargo("web", "crates/web")]);

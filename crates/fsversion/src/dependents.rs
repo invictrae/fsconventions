@@ -3,12 +3,12 @@
 use std::fs;
 use std::path::Path;
 
-use fsconventions::{Dependents, LoadedConfig, Requirement, ResolvedPackage};
+use fsconventions::{Dependents, LoadedConfig, Requirement, ResolvedPackage, TargetFormat};
 use semver::{Version, VersionReq};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::Plan;
-use crate::apply::{lookup_json, relative};
+use crate::document;
 use crate::plan::Dependent;
 
 /// The dependent edges and the notes gathered while looking for them.
@@ -43,7 +43,10 @@ pub fn dependents(loaded: &LoadedConfig, released: &ResolvedPackage, plan: &Plan
             return report;
         }
     };
-    let Some(name) = lookup_json(&document, &section.name_key).and_then(Value::as_str) else {
+    let Some(name) = document::lookup(&document, &section.name_key)
+        .ok()
+        .and_then(Value::as_str)
+    else {
         report.notes.push(format!(
             "note: skipped {relative}: no `{}`; dependents not checked",
             section.name_key
@@ -104,8 +107,12 @@ fn scan(
     };
     let mut tables = Vec::new();
     for path in &section.tables {
-        let segments: Vec<&str> = path.split('.').collect();
-        expand(&document, &segments, "", &mut tables);
+        match document::expand(&document, path) {
+            Ok(found) => tables.extend(found),
+            Err(error) => report
+                .notes
+                .push(format!("note: skipped {relative} `{path}`: {error}")),
+        }
     }
     let mut scan = Scan {
         root: &loaded.root,
@@ -166,7 +173,7 @@ impl Scan<'_> {
         self.section
             .rename_key
             .as_ref()
-            .and_then(|key| lookup_json(entry, key))
+            .and_then(|key| document::lookup(entry, key).ok())
             .and_then(Value::as_str)
             == Some(self.released)
     }
@@ -175,7 +182,7 @@ impl Scan<'_> {
         self.section
             .workspace
             .as_ref()
-            .and_then(|workspace| lookup_json(entry, &workspace.marker))
+            .and_then(|workspace| document::lookup(entry, &workspace.marker).ok())
             .and_then(Value::as_bool)
             .is_some_and(|marker| marker)
     }
@@ -192,7 +199,9 @@ impl Scan<'_> {
             let Ok(document) = read_document(&manifest) else {
                 continue;
             };
-            let Some(entries) = lookup_json(&document, &workspace.table).and_then(Value::as_object)
+            let Some(entries) = document::lookup(&document, &workspace.table)
+                .ok()
+                .and_then(Value::as_object)
             else {
                 continue;
             };
@@ -233,16 +242,12 @@ impl Scan<'_> {
 
 fn read_document(path: &Path) -> Result<Value, String> {
     let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    match path.extension().and_then(|extension| extension.to_str()) {
-        Some("toml") => {
-            let value: toml::Value = text
-                .parse()
-                .map_err(|error: toml::de::Error| error.to_string())?;
-            serde_json::to_value(value).map_err(|error| error.to_string())
-        }
-        Some("json") => serde_json::from_str(&text).map_err(|error| error.to_string()),
-        _ => Err("must end in `.toml` or `.json`".to_owned()),
-    }
+    let format = match path.extension().and_then(|extension| extension.to_str()) {
+        Some("toml") => TargetFormat::Toml,
+        Some("json") => TargetFormat::Json,
+        _ => return Err("must end in `.toml` or `.json`".to_owned()),
+    };
+    document::load(&text, format).map_err(|error| error.to_string())
 }
 
 fn requirement_value(entry: &Value) -> Option<&Value> {
@@ -255,38 +260,6 @@ fn requirement_value(entry: &Value) -> Option<&Value> {
 
 fn requirement_of(entry: &Value) -> Option<&str> {
     requirement_value(entry)?.as_str()
-}
-
-fn expand<'a>(
-    value: &'a Value,
-    segments: &[&str],
-    prefix: &str,
-    tables: &mut Vec<(String, &'a Map<String, Value>)>,
-) {
-    let Some((first, rest)) = segments.split_first() else {
-        if let Some(entries) = value.as_object() {
-            tables.push((prefix.to_owned(), entries));
-        }
-        return;
-    };
-    let Some(object) = value.as_object() else {
-        return;
-    };
-    if *first == "*" {
-        for (key, child) in object {
-            expand(child, rest, &joined(prefix, key), tables);
-        }
-    } else if let Some(child) = object.get(*first) {
-        expand(child, rest, &joined(prefix, first), tables);
-    }
-}
-
-fn joined(prefix: &str, key: &str) -> String {
-    if prefix.is_empty() {
-        key.to_owned()
-    } else {
-        format!("{prefix}.{key}")
-    }
 }
 
 fn requirement_for(requirement: &str, kind: Requirement) -> Option<VersionReq> {
@@ -317,6 +290,18 @@ fn partial_version(requirement: &str) -> Option<(u64, u64)> {
 fn rejects(requirement: &VersionReq, current: Option<&Version>, next: &Version) -> bool {
     let admitted = current.is_none_or(|current| requirement.matches(current));
     admitted && !requirement.matches(next)
+}
+
+fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
+    path.strip_prefix(root).unwrap_or(path)
+}
+
+fn joined(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
+    }
 }
 
 fn slashed(path: &Path) -> String {

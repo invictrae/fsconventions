@@ -6,7 +6,7 @@ use std::ops::Range;
 use fsconventions::{Key, KeySegment, TargetFormat};
 use regex::Regex;
 use semver::Version;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 /// A version target: a format plus the key or pattern that locates the version.
@@ -274,6 +274,95 @@ pub fn rewrite_lockfile(
             serialize_json(&document)
         }
         TargetFormat::Regex => Err(Error::LockfileFormat),
+    }
+}
+
+/// Parses a TOML or JSON manifest into the value model used for lookups.
+pub fn load(text: &str, format: TargetFormat) -> Result<Value, Error> {
+    match format {
+        TargetFormat::Toml => {
+            let value: toml::Value = text
+                .parse()
+                .map_err(|error: toml::de::Error| Error::Toml(error.to_string()))?;
+            serde_json::to_value(value).map_err(|error| Error::Convert(error.to_string()))
+        }
+        TargetFormat::Json => {
+            serde_json::from_str(text).map_err(|error| Error::Json(error.to_string()))
+        }
+        TargetFormat::Regex => Err(Error::UnsupportedFormat),
+    }
+}
+
+/// Resolves one dotted key against a parsed value.
+pub fn lookup<'a>(value: &'a Value, key: &str) -> Result<&'a Value, Error> {
+    let key = parse_key(key)?;
+    let mut current = value;
+    for segment in key.segments() {
+        let object = current
+            .as_object()
+            .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+        current = match segment {
+            KeySegment::Name(name) => object.get(name),
+            KeySegment::Wildcard => {
+                if object.len() > 1 {
+                    return Err(Error::Ambiguous {
+                        key: key.as_str().to_owned(),
+                        count: object.len(),
+                    });
+                }
+                object.values().next()
+            }
+        }
+        .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+    }
+    Ok(current)
+}
+
+/// Expands a dotted table key into the matching objects and their paths.
+pub fn expand<'a>(value: &'a Value, table: &str) -> Result<Tables<'a>, Error> {
+    let key = parse_key(table)?;
+    let mut tables = Vec::new();
+    expand_into(value, key.segments(), "", &mut tables);
+    Ok(tables)
+}
+
+/// The objects a table key expands to, each with its dotted path.
+pub type Tables<'a> = Vec<(String, &'a Map<String, Value>)>;
+
+fn expand_into<'a>(
+    value: &'a Value,
+    segments: &[KeySegment],
+    prefix: &str,
+    tables: &mut Tables<'a>,
+) {
+    let Some((first, rest)) = segments.split_first() else {
+        if let Some(entries) = value.as_object() {
+            tables.push((prefix.to_owned(), entries));
+        }
+        return;
+    };
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    match first {
+        KeySegment::Name(name) => {
+            if let Some(child) = object.get(name) {
+                expand_into(child, rest, &joined(prefix, name), tables);
+            }
+        }
+        KeySegment::Wildcard => {
+            for (name, child) in object {
+                expand_into(child, rest, &joined(prefix, name), tables);
+            }
+        }
+    }
+}
+
+fn joined(prefix: &str, key: &str) -> String {
+    if prefix.is_empty() {
+        key.to_owned()
+    } else {
+        format!("{prefix}.{key}")
     }
 }
 
@@ -551,6 +640,12 @@ pub enum Error {
     /// A JSON document could not be parsed.
     #[error("not valid JSON: {0}")]
     Json(String),
+    /// A TOML value could not be converted to the shared value model.
+    #[error("cannot be converted to a JSON value: {0}")]
+    Convert(String),
+    /// A manifest does not have a supported extension.
+    #[error("must end in `.toml` or `.json`")]
+    UnsupportedFormat,
     /// A value could not be serialized.
     #[error("failed to serialize JSON: {0}")]
     Serialize(String),
@@ -752,5 +847,46 @@ mod tests {
             error,
             Error::SeveralLockfileEntries { count: 2, .. }
         ));
+    }
+
+    #[test]
+    fn lookup_and_expand_honor_quoted_segments() {
+        let value = serde_json::json!({
+            "package": { "a.b": "demo" },
+            "dependencies": {
+                "a.b": { "version": "1.0.0" }
+            }
+        });
+
+        assert_eq!(
+            lookup(&value, r#"package["a.b"]"#).unwrap(),
+            &serde_json::json!("demo")
+        );
+        let tables = expand(&value, r#"dependencies["a.b"]"#).unwrap();
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].0, "dependencies.a.b");
+    }
+
+    #[test]
+    fn expand_walks_a_wildcard() {
+        let value = serde_json::json!({
+            "dependencies": {
+                "a": { "version": "1.0.0" },
+                "b": { "version": "2.0.0" }
+            }
+        });
+        let tables = expand(&value, "dependencies.*").unwrap();
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].0, "dependencies.a");
+        assert_eq!(tables[1].0, "dependencies.b");
+    }
+
+    #[test]
+    fn load_reads_toml_and_json() {
+        let toml = load("[package]\nname = \"demo\"\n", TargetFormat::Toml).unwrap();
+        assert_eq!(lookup(&toml, "package.name").unwrap(), "demo");
+
+        let json = load("{\"name\":\"demo\"}", TargetFormat::Json).unwrap();
+        assert_eq!(lookup(&json, "name").unwrap(), "demo");
     }
 }
