@@ -10,11 +10,11 @@ use gix::refs::transaction::PreviousValue;
 
 use fschangelog::Repository;
 use fsconventions::{Key, KeySegment, LoadedConfig, ResolvedPackage, TargetFormat};
-use regex::Regex;
 use semver::Version;
 use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 use crate::Error;
+use crate::document;
 use crate::plan::{Plan, Step};
 
 /// Reports one progress or note line.
@@ -79,7 +79,7 @@ struct TargetFile {
     path: PathBuf,
     relative: PathBuf,
     format: TargetFormat,
-    key: Option<Key>,
+    key: Option<String>,
     regex: Option<String>,
 }
 
@@ -301,23 +301,11 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
 
     let mut targets = Vec::with_capacity(package.files.len());
     for file in &package.files {
-        let key = file
-            .key
-            .as_deref()
-            .map(|text| {
-                Key::parse(text).ok_or_else(|| {
-                    Error::Config(format!(
-                        "`{}`: `{text}` is not a valid target key",
-                        file.path.display()
-                    ))
-                })
-            })
-            .transpose()?;
         targets.push(TargetFile {
             path: root.join(&file.path),
             relative: file.path.clone(),
             format: file.format,
-            key,
+            key: file.key.clone(),
             regex: file.regex.clone(),
         });
     }
@@ -372,106 +360,57 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
 
 fn read_target(target: &TargetFile) -> Result<Version, Error> {
     let text = read_text(&target.path, &target.relative)?;
-    match target.format {
-        TargetFormat::Toml => {
-            let document = parse_toml(&text, &target.relative)?;
-            let key = target_key(target)?;
-            let item = resolve_toml(document.as_item(), target)?;
-            let value = item.as_str().ok_or_else(|| {
-                Error::Repository(format!(
-                    "`{}`: `{}` does not hold a string",
-                    target.relative.display(),
-                    key.as_str()
-                ))
-            })?;
-            parse_version(value, target)
+    document::Target::new(
+        target.format,
+        target.key.as_deref(),
+        target.regex.as_deref(),
+    )
+    .read(&text)
+    .map_err(|error| target_error(&target.relative, error))
+}
+
+fn target_error(relative: &Path, error: document::Error) -> Error {
+    use document::Error as DocumentError;
+    let label = relative.display();
+    match error {
+        DocumentError::InvalidKey(key)
+        | DocumentError::EmptyKey { key }
+        | DocumentError::WildcardField { key } => {
+            Error::Config(format!("`{label}`: `{key}` is not a valid target key"))
         }
-        TargetFormat::Json => {
-            let document = parse_json(&text, &target.relative)?;
-            let key = target_key(target)?;
-            let value = resolve_json(&document, target)?.as_str().ok_or_else(|| {
-                Error::Repository(format!(
-                    "`{}`: `{}` is missing or does not hold a string",
-                    target.relative.display(),
-                    key.as_str()
-                ))
-            })?;
-            parse_version(value, target)
+        DocumentError::NoKey => Error::Repository(format!("`{label}` has no key")),
+        DocumentError::Toml(message) => {
+            Error::Repository(format!("`{label}` is not valid TOML: {message}"))
         }
-        TargetFormat::Regex => {
-            let compiled = compile_regex(target)?;
-            let captured = single_capture(&compiled, &text, target)?;
-            parse_version(captured, target)
+        DocumentError::Json(message) => {
+            Error::Repository(format!("`{label}` is not valid JSON: {message}"))
+        }
+        DocumentError::Missing(key) => Error::Repository(format!("`{label}` has no key `{key}`")),
+        DocumentError::Ambiguous { key, count } => Error::Repository(format!(
+            "`{label}` matches {count} entries for `{key}`; expected 1"
+        )),
+        DocumentError::NotString { key } => {
+            Error::Repository(format!("`{label}`: `{key}` does not hold a string"))
+        }
+        DocumentError::InvalidVersion(value) => {
+            Error::Repository(format!("`{label}` holds `{value}`, which is not a version"))
+        }
+        DocumentError::InvalidRegex(pattern, message) => Error::Config(format!(
+            "`{label}`: `{pattern}` is not a valid regular expression: {message}"
+        )),
+        DocumentError::NoMatch(pattern) => {
+            Error::Repository(format!("`{label}` does not match `{pattern}`"))
+        }
+        DocumentError::SeveralMatches(pattern) => Error::Repository(format!(
+            "`{label}` matches `{pattern}` more than once; exactly one match is required"
+        )),
+        DocumentError::NoCapture(pattern) => {
+            Error::Repository(format!("`{label}` has no first capture in `{pattern}`"))
+        }
+        DocumentError::Serialize(message) => {
+            Error::Environment(format!("failed to serialize `{label}`: {message}"))
         }
     }
-}
-
-fn target_key(target: &TargetFile) -> Result<&Key, Error> {
-    target
-        .key
-        .as_ref()
-        .ok_or_else(|| Error::Repository(format!("`{}` has no key", target.relative.display())))
-}
-
-fn missing_key(target: &TargetFile, key: &Key) -> Error {
-    Error::Repository(format!(
-        "`{}` has no key `{}`",
-        target.relative.display(),
-        key.as_str()
-    ))
-}
-
-fn several_entries(target: &TargetFile, key: &Key, count: usize) -> Error {
-    Error::Repository(format!(
-        "`{}` matches {count} entries for `{}`; expected 1",
-        target.relative.display(),
-        key.as_str()
-    ))
-}
-
-fn resolve_toml<'a>(item: &'a Item, target: &TargetFile) -> Result<&'a Item, Error> {
-    let key = target_key(target)?;
-    let mut current = item;
-    for segment in key.segments() {
-        let table = current
-            .as_table_like()
-            .ok_or_else(|| missing_key(target, key))?;
-        current = match segment {
-            KeySegment::Name(name) => table.get(name),
-            KeySegment::Wildcard => {
-                if table.len() > 1 {
-                    return Err(several_entries(target, key, table.len()));
-                }
-                table.iter().next().map(|(_, item)| item)
-            }
-        }
-        .ok_or_else(|| missing_key(target, key))?;
-    }
-    Ok(current)
-}
-
-fn resolve_json<'a>(
-    value: &'a serde_json::Value,
-    target: &TargetFile,
-) -> Result<&'a serde_json::Value, Error> {
-    let key = target_key(target)?;
-    let mut current = value;
-    for segment in key.segments() {
-        let object = current
-            .as_object()
-            .ok_or_else(|| missing_key(target, key))?;
-        current = match segment {
-            KeySegment::Name(name) => object.get(name),
-            KeySegment::Wildcard => {
-                if object.len() > 1 {
-                    return Err(several_entries(target, key, object.len()));
-                }
-                object.values().next()
-            }
-        }
-        .ok_or_else(|| missing_key(target, key))?;
-    }
-    Ok(current)
 }
 
 fn check_consistency(
@@ -1458,58 +1397,13 @@ fn heading_version(line: &str) -> Option<String> {
 }
 
 fn apply_edit(text: &str, target: &TargetFile, next: &Version) -> Result<String, Error> {
-    match target.format {
-        TargetFormat::Toml => {
-            let mut document = parse_toml(text, &target.relative)?;
-            let item = resolve_toml_mut(document.as_item_mut(), target)?;
-            let mut value = toml_edit::Value::from(next.to_string());
-            if let Some(old) = item.as_value() {
-                *value.decor_mut() = old.decor().clone();
-            }
-            *item = Item::Value(value);
-            Ok(document.to_string())
-        }
-        TargetFormat::Json => {
-            let mut document = parse_json(text, &target.relative)?;
-            set_json(&mut document, next, target)?;
-            let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
-                Error::Environment(format!(
-                    "failed to serialize `{}`: {error}",
-                    target.relative.display()
-                ))
-            })?;
-            updated.push('\n');
-            Ok(updated)
-        }
-        TargetFormat::Regex => {
-            let compiled = compile_regex(target)?;
-            let mut matches = compiled.captures_iter(text);
-            let Some(captures) = matches.next() else {
-                return Err(Error::Environment(format!(
-                    "`{}` no longer matches its pattern",
-                    target.relative.display()
-                )));
-            };
-            if matches.next().is_some() {
-                return Err(Error::Environment(format!(
-                    "`{}` matches its pattern more than once",
-                    target.relative.display()
-                )));
-            }
-            let range = captures
-                .get(1)
-                .ok_or_else(|| {
-                    Error::Environment(format!(
-                        "`{}` lost its capture group",
-                        target.relative.display()
-                    ))
-                })?
-                .range();
-            let mut updated = text.to_owned();
-            updated.replace_range(range, &next.to_string());
-            Ok(updated)
-        }
-    }
+    document::Target::new(
+        target.format,
+        target.key.as_deref(),
+        target.regex.as_deref(),
+    )
+    .rewrite(text, next)
+    .map_err(|error| target_error(&target.relative, error))
 }
 
 fn write_changed(
@@ -1600,27 +1494,6 @@ fn read_text(path: &Path, relative: &Path) -> Result<String, Error> {
     }
 }
 
-fn resolve_toml_mut<'a>(item: &'a mut Item, target: &TargetFile) -> Result<&'a mut Item, Error> {
-    let key = target_key(target)?;
-    let mut current = item;
-    for segment in key.segments() {
-        let table = current
-            .as_table_like_mut()
-            .ok_or_else(|| missing_key(target, key))?;
-        current = match segment {
-            KeySegment::Name(name) => table.get_mut(name),
-            KeySegment::Wildcard => {
-                if table.len() > 1 {
-                    return Err(several_entries(target, key, table.len()));
-                }
-                table.iter_mut().next().map(|(_, item)| item)
-            }
-        }
-        .ok_or_else(|| missing_key(target, key))?;
-    }
-    Ok(current)
-}
-
 pub(crate) fn lookup_json<'a>(
     value: &'a serde_json::Value,
     key: &str,
@@ -1631,89 +1504,6 @@ pub(crate) fn lookup_json<'a>(
         value = value.as_object()?.get(segment)?;
     }
     Some(value)
-}
-
-fn set_json(
-    value: &mut serde_json::Value,
-    next: &Version,
-    target: &TargetFile,
-) -> Result<(), Error> {
-    let key = target_key(target)?;
-    let Some((last, parents)) = key.segments().split_last() else {
-        return Err(Error::Environment(format!("`{}` is empty", key.as_str())));
-    };
-    let mut current = value;
-    for segment in parents {
-        let object = current.as_object_mut().ok_or_else(|| {
-            Error::Environment(format!("`{}` does not address a JSON object", key.as_str()))
-        })?;
-        current = match segment {
-            KeySegment::Name(name) => object.get_mut(name),
-            KeySegment::Wildcard => {
-                if object.len() > 1 {
-                    return Err(several_entries(target, key, object.len()));
-                }
-                object.values_mut().next()
-            }
-        }
-        .ok_or_else(|| Error::Environment(format!("`{}` is missing", key.as_str())))?;
-    }
-    let KeySegment::Name(name) = last else {
-        return Err(Error::Environment(format!(
-            "`{}` ends with a wildcard",
-            key.as_str()
-        )));
-    };
-    let object = current.as_object_mut().ok_or_else(|| {
-        Error::Environment(format!("`{}` does not address a JSON object", key.as_str()))
-    })?;
-    object.insert(name.clone(), serde_json::Value::String(next.to_string()));
-    Ok(())
-}
-
-fn compile_regex(target: &TargetFile) -> Result<Regex, Error> {
-    let pattern = target.regex.as_deref().unwrap_or_default();
-    Regex::new(pattern).map_err(|error| {
-        Error::Config(format!(
-            "`{}`: `{pattern}` is not a valid regular expression: {error}",
-            target.relative.display()
-        ))
-    })
-}
-
-fn single_capture<'a>(regex: &Regex, text: &'a str, target: &TargetFile) -> Result<&'a str, Error> {
-    let pattern = target.regex.as_deref().unwrap_or_default();
-    let mut matches = regex.captures_iter(text);
-    let Some(captures) = matches.next() else {
-        return Err(Error::Repository(format!(
-            "`{}` does not match `{pattern}`",
-            target.relative.display()
-        )));
-    };
-    if matches.next().is_some() {
-        return Err(Error::Repository(format!(
-            "`{}` matches `{pattern}` more than once; exactly one match is required",
-            target.relative.display()
-        )));
-    }
-    captures
-        .get(1)
-        .and_then(|capture| text.get(capture.range()))
-        .ok_or_else(|| {
-            Error::Repository(format!(
-                "`{}` has no first capture in `{pattern}`",
-                target.relative.display()
-            ))
-        })
-}
-
-fn parse_version(value: &str, target: &TargetFile) -> Result<Version, Error> {
-    Version::parse(value).map_err(|_| {
-        Error::Repository(format!(
-            "`{}` holds `{value}`, which is not a version",
-            target.relative.display()
-        ))
-    })
 }
 
 pub(crate) fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {

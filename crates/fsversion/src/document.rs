@@ -1,0 +1,382 @@
+//! Addresses and rewrites version fields in TOML, JSON, and regex documents.
+
+use std::ops::Range;
+
+use fsconventions::{Key, KeySegment, TargetFormat};
+use regex::Regex;
+use semver::Version;
+use serde_json::Value;
+use toml_edit::{DocumentMut, Item};
+
+/// A version target: a format plus the key or pattern that locates the version.
+#[derive(Debug, Clone, Copy)]
+pub struct Target<'a> {
+    format: TargetFormat,
+    key: Option<&'a str>,
+    regex: Option<&'a str>,
+}
+
+impl<'a> Target<'a> {
+    /// Builds a target from the configured key or regex.
+    #[must_use]
+    pub const fn new(format: TargetFormat, key: Option<&'a str>, regex: Option<&'a str>) -> Self {
+        Self { format, key, regex }
+    }
+
+    /// Reads the version the target addresses.
+    pub fn read(&self, text: &str) -> Result<Version, Error> {
+        match self.format {
+            TargetFormat::Toml => {
+                let document = parse_toml(text)?;
+                let key = self.parsed_key()?;
+                let item = resolve_toml(document.as_item(), &key)?;
+                let value = item.as_str().ok_or_else(|| Error::NotString {
+                    key: key.as_str().to_owned(),
+                })?;
+                parse_version(value)
+            }
+            TargetFormat::Json => {
+                let document = parse_json(text)?;
+                let key = self.parsed_key()?;
+                let value = resolve_json(&document, &key)?;
+                let value = value.as_str().ok_or_else(|| Error::NotString {
+                    key: key.as_str().to_owned(),
+                })?;
+                parse_version(value)
+            }
+            TargetFormat::Regex => {
+                let pattern = self.regex.unwrap_or_default();
+                let compiled = compile_regex(pattern)?;
+                parse_version(single_capture(&compiled, text, pattern)?)
+            }
+        }
+    }
+
+    /// Rewrites the version the target addresses.
+    pub fn rewrite(&self, text: &str, next: &Version) -> Result<String, Error> {
+        match self.format {
+            TargetFormat::Toml => {
+                let mut document = parse_toml(text)?;
+                let key = self.parsed_key()?;
+                let item = resolve_toml_mut(document.as_item_mut(), &key)?;
+                let mut value = toml_edit::Value::from(next.to_string());
+                if let Some(old) = item.as_value() {
+                    *value.decor_mut() = old.decor().clone();
+                }
+                *item = Item::Value(value);
+                Ok(document.to_string())
+            }
+            TargetFormat::Json => {
+                let mut document = parse_json(text)?;
+                let key = self.parsed_key()?;
+                set_json(&mut document, &key, next)?;
+                serialize_json(&document)
+            }
+            TargetFormat::Regex => {
+                let pattern = self.regex.unwrap_or_default();
+                let compiled = compile_regex(pattern)?;
+                let range = capture_range(&compiled, text, pattern)?;
+                let mut updated = text.to_owned();
+                updated.replace_range(range, &next.to_string());
+                Ok(updated)
+            }
+        }
+    }
+
+    fn parsed_key(&self) -> Result<Key, Error> {
+        let text = self.key.ok_or(Error::NoKey)?;
+        parse_key(text)
+    }
+}
+
+fn parse_key(text: &str) -> Result<Key, Error> {
+    Key::parse(text).ok_or_else(|| Error::InvalidKey(text.to_owned()))
+}
+
+fn parse_toml(text: &str) -> Result<DocumentMut, Error> {
+    text.parse::<DocumentMut>()
+        .map_err(|error| Error::Toml(error.to_string()))
+}
+
+fn parse_json(text: &str) -> Result<Value, Error> {
+    serde_json::from_str(text).map_err(|error| Error::Json(error.to_string()))
+}
+
+fn serialize_json(value: &Value) -> Result<String, Error> {
+    let mut updated =
+        serde_json::to_string_pretty(value).map_err(|error| Error::Serialize(error.to_string()))?;
+    updated.push('\n');
+    Ok(updated)
+}
+
+fn parse_version(value: &str) -> Result<Version, Error> {
+    Version::parse(value).map_err(|_| Error::InvalidVersion(value.to_owned()))
+}
+
+fn compile_regex(pattern: &str) -> Result<Regex, Error> {
+    Regex::new(pattern).map_err(|error| Error::InvalidRegex(pattern.to_owned(), error.to_string()))
+}
+
+fn single_capture<'a>(regex: &Regex, text: &'a str, pattern: &str) -> Result<&'a str, Error> {
+    let mut matches = regex.captures_iter(text);
+    let Some(captures) = matches.next() else {
+        return Err(Error::NoMatch(pattern.to_owned()));
+    };
+    if matches.next().is_some() {
+        return Err(Error::SeveralMatches(pattern.to_owned()));
+    }
+    captures
+        .get(1)
+        .and_then(|capture| text.get(capture.range()))
+        .ok_or_else(|| Error::NoCapture(pattern.to_owned()))
+}
+
+fn capture_range(regex: &Regex, text: &str, pattern: &str) -> Result<Range<usize>, Error> {
+    let mut matches = regex.captures_iter(text);
+    let Some(captures) = matches.next() else {
+        return Err(Error::NoMatch(pattern.to_owned()));
+    };
+    if matches.next().is_some() {
+        return Err(Error::SeveralMatches(pattern.to_owned()));
+    }
+    captures
+        .get(1)
+        .map(|capture| capture.range())
+        .ok_or_else(|| Error::NoCapture(pattern.to_owned()))
+}
+
+fn resolve_toml<'a>(item: &'a Item, key: &Key) -> Result<&'a Item, Error> {
+    let mut current = item;
+    for segment in key.segments() {
+        let table = current
+            .as_table_like()
+            .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+        current = match segment {
+            KeySegment::Name(name) => table.get(name),
+            KeySegment::Wildcard => {
+                if table.len() > 1 {
+                    return Err(Error::Ambiguous {
+                        key: key.as_str().to_owned(),
+                        count: table.len(),
+                    });
+                }
+                table.iter().next().map(|(_, item)| item)
+            }
+        }
+        .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+    }
+    Ok(current)
+}
+
+fn resolve_toml_mut<'a>(item: &'a mut Item, key: &Key) -> Result<&'a mut Item, Error> {
+    let mut current = item;
+    for segment in key.segments() {
+        let table = current
+            .as_table_like_mut()
+            .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+        current = match segment {
+            KeySegment::Name(name) => table.get_mut(name),
+            KeySegment::Wildcard => {
+                if table.len() > 1 {
+                    return Err(Error::Ambiguous {
+                        key: key.as_str().to_owned(),
+                        count: table.len(),
+                    });
+                }
+                table.iter_mut().next().map(|(_, item)| item)
+            }
+        }
+        .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+    }
+    Ok(current)
+}
+
+fn resolve_json<'a>(value: &'a Value, key: &Key) -> Result<&'a Value, Error> {
+    let mut current = value;
+    for segment in key.segments() {
+        let object = current
+            .as_object()
+            .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+        current = match segment {
+            KeySegment::Name(name) => object.get(name),
+            KeySegment::Wildcard => {
+                if object.len() > 1 {
+                    return Err(Error::Ambiguous {
+                        key: key.as_str().to_owned(),
+                        count: object.len(),
+                    });
+                }
+                object.values().next()
+            }
+        }
+        .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+    }
+    Ok(current)
+}
+
+fn set_json(value: &mut Value, key: &Key, next: &Version) -> Result<(), Error> {
+    let Some((last, parents)) = key.segments().split_last() else {
+        return Err(Error::EmptyKey {
+            key: key.as_str().to_owned(),
+        });
+    };
+    let mut current = value;
+    for segment in parents {
+        let object = current
+            .as_object_mut()
+            .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+        current = match segment {
+            KeySegment::Name(name) => object.get_mut(name),
+            KeySegment::Wildcard => {
+                if object.len() > 1 {
+                    return Err(Error::Ambiguous {
+                        key: key.as_str().to_owned(),
+                        count: object.len(),
+                    });
+                }
+                object.values_mut().next()
+            }
+        }
+        .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+    }
+    let KeySegment::Name(name) = last else {
+        return Err(Error::WildcardField {
+            key: key.as_str().to_owned(),
+        });
+    };
+    let object = current
+        .as_object_mut()
+        .ok_or_else(|| Error::Missing(key.as_str().to_owned()))?;
+    object.insert(name.clone(), Value::String(next.to_string()));
+    Ok(())
+}
+
+/// A document or target failure, before a caller adds its file label.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The configured key is not valid dotted syntax.
+    #[error("`{0}` is not a valid key")]
+    InvalidKey(String),
+    /// A target has no key.
+    #[error("has no key")]
+    NoKey,
+    /// A key has no segments.
+    #[error("`{key}` is empty")]
+    EmptyKey {
+        /// The key as written.
+        key: String,
+    },
+    /// A key ends with a wildcard where a field name is required.
+    #[error("`{key}` ends with a wildcard")]
+    WildcardField {
+        /// The key as written.
+        key: String,
+    },
+    /// A TOML document could not be parsed.
+    #[error("not valid TOML: {0}")]
+    Toml(String),
+    /// A JSON document could not be parsed.
+    #[error("not valid JSON: {0}")]
+    Json(String),
+    /// A value could not be serialized.
+    #[error("failed to serialize JSON: {0}")]
+    Serialize(String),
+    /// The addressed value is not a string.
+    #[error("`{key}` does not hold a string")]
+    NotString {
+        /// The key as written.
+        key: String,
+    },
+    /// The addressed value is not a semantic version.
+    #[error("holds `{0}`, which is not a version")]
+    InvalidVersion(String),
+    /// A key matched no entry.
+    #[error("has no key `{0}`")]
+    Missing(String),
+    /// A wildcard matched more than one entry.
+    #[error("matches {count} entries for `{key}`; expected 1")]
+    Ambiguous {
+        /// The key as written.
+        key: String,
+        /// How many entries matched.
+        count: usize,
+    },
+    /// A regex target's pattern is invalid.
+    #[error("`{0}` is not a valid regular expression: {1}")]
+    InvalidRegex(String, String),
+    /// A regex target matched nothing.
+    #[error("does not match `{0}`")]
+    NoMatch(String),
+    /// A regex target matched more than once.
+    #[error("matches `{0}` more than once; exactly one match is required")]
+    SeveralMatches(String),
+    /// A regex target has no first capture.
+    #[error("has no first capture in `{0}`")]
+    NoCapture(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(text: &str) -> Version {
+        Version::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_toml_target_reads_and_preserves_decorations() {
+        let text = "# keep\n[package]\nname = \"demo\"\nversion = \"1.0.0\" # note\n";
+        let target = Target::new(TargetFormat::Toml, Some("package.version"), None);
+
+        assert_eq!(target.read(text).unwrap(), version("1.0.0"));
+        let updated = target.rewrite(text, &version("1.1.0")).unwrap();
+        assert!(updated.contains("version = \"1.1.0\" # note"), "{updated}");
+        assert!(updated.contains("# keep"), "{updated}");
+    }
+
+    #[test]
+    fn a_json_target_reads_and_rewrites_in_place() {
+        let text = "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\"\n}";
+        let target = Target::new(TargetFormat::Json, Some("version"), None);
+
+        assert_eq!(target.read(text).unwrap(), version("1.0.0"));
+        let updated = target.rewrite(text, &version("1.1.0")).unwrap();
+        assert!(updated.contains("\"version\": \"1.1.0\""), "{updated}");
+        assert!(
+            updated.starts_with("{\n  \"name\": \"demo\""),
+            "key order changed: {updated}"
+        );
+    }
+
+    #[test]
+    fn a_regex_target_replaces_only_the_capture() {
+        let text = "[package]\nversion = \"1.0.0\"\n";
+        let target = Target::new(TargetFormat::Regex, None, Some(r#"version = "([^"]+)""#));
+
+        assert_eq!(target.read(text).unwrap(), version("1.0.0"));
+        let updated = target.rewrite(text, &version("1.1.0")).unwrap();
+        assert_eq!(updated, "[package]\nversion = \"1.1.0\"\n");
+    }
+
+    #[test]
+    fn quoted_key_segments_address_literal_dots() {
+        let text =
+            "[package]\nversion = \"1.0.0\"\n\n[dependencies.\"a.b\"]\nversion = \"2.0.0\"\n";
+        let target = Target::new(
+            TargetFormat::Toml,
+            Some(r#"dependencies["a.b"].version"#),
+            None,
+        );
+
+        assert_eq!(target.read(text).unwrap(), version("2.0.0"));
+    }
+
+    #[test]
+    fn a_wildcard_with_several_entries_is_ambiguous() {
+        let text = "[package]\na = \"1.0.0\"\nb = \"2.0.0\"\n";
+        let target = Target::new(TargetFormat::Toml, Some("package.*"), None);
+
+        let error = target.read(text).unwrap_err();
+        assert!(matches!(error, Error::Ambiguous { count: 2, .. }));
+    }
+}

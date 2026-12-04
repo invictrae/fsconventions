@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod dependents;
+mod document;
 pub mod init;
 pub mod plan;
 
