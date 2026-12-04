@@ -1,3 +1,9 @@
+## [0.1.1](https://github.com/invictrae/fsconventions/compare/fscommit-v0.1.0...fscommit-v0.1.1) - 2026-12-04
+
+### Fixed
+
+- add crate readmes and crates.io keywords ([`ed36724`](https://github.com/invictrae/fsconventions/commit/ed36724e10e41ebd0191fa9c0f2f29e45e02213e))
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
