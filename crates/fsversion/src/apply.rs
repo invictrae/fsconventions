@@ -639,11 +639,7 @@ fn slash(path: &Path) -> String {
 }
 
 fn release_subject(plan: &Plan) -> Result<String, Error> {
-    let next = next_version(plan)?;
-    Ok(plan.current.as_ref().map_or_else(
-        || format!("{} {next}", plan.package),
-        |current| format!("chore(release): {} {current} -> {next}", plan.package),
-    ))
+    Ok(format!("chore(release): {}", next_version(plan)?))
 }
 
 fn run_commit(
