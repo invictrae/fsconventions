@@ -1,6 +1,6 @@
 # fsversion
 
-[![crates.io](https://img.shields.io/crates/v/fsversion.svg)](https://crates.io/crates/fsversion) [![docs.rs](https://img.shields.io/docsrs/fsversion.svg)](https://docs.rs/fsversion) [![license](https://img.shields.io/crates/l/fsversion.svg)](https://crates.io/crates/fsversion)
+[![crates.io](https://img.shields.io/crates/v/fsversion.svg)](https://crates.io/crates/fsversion) [![downloads](https://img.shields.io/crates/d/fsversion.svg)](https://crates.io/crates/fsversion) [![msrv](https://img.shields.io/crates/msrv/fsversion.svg)](https://crates.io/crates/fsversion) [![docs.rs](https://img.shields.io/docsrs/fsversion.svg)](https://docs.rs/fsversion) [![license](https://img.shields.io/crates/l/fsversion.svg)](https://crates.io/crates/fsversion)
 
 Computes the next version from tags and commits, writes version files, updates the changelog, commits, and tags.
 
