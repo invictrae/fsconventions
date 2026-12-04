@@ -9,9 +9,8 @@ use gix::bstr::ByteSlice;
 use gix::refs::transaction::PreviousValue;
 
 use fschangelog::Repository;
-use fsconventions::{Key, KeySegment, LoadedConfig, ResolvedPackage, TargetFormat};
+use fsconventions::{LoadedConfig, ResolvedPackage, TargetFormat};
 use semver::Version;
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 use crate::Error;
 use crate::document;
@@ -91,7 +90,7 @@ struct LockfileTarget {
     path: PathBuf,
     relative: PathBuf,
     format: TargetFormat,
-    key: Key,
+    key: String,
     r#where: BTreeMap<String, String>,
     absent: Vec<String>,
 }
@@ -323,16 +322,10 @@ fn resolve(loaded: &LoadedConfig, package: &ResolvedPackage) -> Result<Resolved,
             ))
         })?;
         let path_text = slash(package_path);
-        let key_text = rule
+        let key = rule
             .key
             .replace(PACKAGE_PLACEHOLDER, &package.name)
             .replace(PATH_PLACEHOLDER, &path_text);
-        let key = Key::parse(&key_text).ok_or_else(|| {
-            Error::Config(format!(
-                "`{}`: `{key_text}` is not a valid lockfile key",
-                relative.display()
-            ))
-        })?;
         let r#where = rule
             .r#where
             .iter()
@@ -410,6 +403,7 @@ fn target_error(relative: &Path, error: document::Error) -> Error {
         DocumentError::Serialize(message) => {
             Error::Environment(format!("failed to serialize `{label}`: {message}"))
         }
+        other => Error::Repository(format!("`{label}`: {other}")),
     }
 }
 
@@ -974,277 +968,46 @@ fn read_lockfile(path: &Path, relative: &Path) -> Result<String, Error> {
 }
 
 fn apply_lockfile_edit(text: &str, rule: &LockfileTarget, next: &Version) -> Result<String, Error> {
-    match rule.format {
-        TargetFormat::Toml => {
-            let mut document = parse_toml(text, &rule.relative)?;
-            set_lockfile_toml(&mut document, rule, next)?;
-            Ok(document.to_string())
+    document::rewrite_lockfile(
+        text,
+        rule.format,
+        &rule.key,
+        &rule.r#where,
+        &rule.absent,
+        next,
+    )
+    .map_err(|error| lockfile_error(&rule.relative, error))
+}
+
+fn lockfile_error(relative: &Path, error: document::Error) -> Error {
+    use document::Error as DocumentError;
+    let label = relative.display();
+    match error {
+        DocumentError::InvalidKey(key)
+        | DocumentError::EmptyKey { key }
+        | DocumentError::WildcardField { key } => {
+            Error::Config(format!("`{label}`: `{key}` is not a valid lockfile key"))
         }
-        TargetFormat::Json => {
-            let mut document = parse_json(text, &rule.relative)?;
-            set_lockfile_json(&mut document, rule, next)?;
-            let mut updated = serde_json::to_string_pretty(&document).map_err(|error| {
-                Error::Environment(format!(
-                    "failed to serialize `{}`: {error}",
-                    rule.relative.display()
-                ))
-            })?;
-            updated.push('\n');
-            Ok(updated)
+        DocumentError::Toml(message) => {
+            Error::Repository(format!("`{label}` is not valid TOML: {message}"))
         }
-        TargetFormat::Regex => Err(Error::Config(format!(
-            "`{}`: lockfile format must be `toml` or `json`",
-            rule.relative.display()
-        ))),
-    }
-}
-
-fn set_lockfile_toml(
-    document: &mut DocumentMut,
-    rule: &LockfileTarget,
-    next: &Version,
-) -> Result<(), Error> {
-    let (field, path) = lockfile_path_toml(document.as_item(), rule)?;
-    let table =
-        toml_object_mut(document.as_item_mut(), &path).ok_or_else(|| no_lockfile_entry(rule))?;
-    let mut value = toml_edit::Value::from(next.to_string());
-    if let Some(old) = table.get(&field).and_then(Item::as_value) {
-        *value.decor_mut() = old.decor().clone();
-    }
-    table.insert(&field, Item::Value(value));
-    Ok(())
-}
-
-fn lockfile_path_toml(
-    item: &Item,
-    rule: &LockfileTarget,
-) -> Result<(String, Vec<TomlStep>), Error> {
-    let (field, parents) = lockfile_field(rule)?;
-    let candidates: Vec<(Vec<TomlStep>, &dyn TableLike)> = toml_candidates(item, parents)
-        .into_iter()
-        .filter(|(_, candidate)| toml_matches(*candidate, rule))
-        .collect();
-    match candidates.len() {
-        0 => Err(no_lockfile_entry(rule)),
-        1 => candidates
-            .into_iter()
-            .next()
-            .map(|(path, _)| (field, path))
-            .ok_or_else(|| no_lockfile_entry(rule)),
-        count => Err(several_lockfile_entries(rule, count)),
-    }
-}
-
-#[derive(Clone)]
-enum TomlStep {
-    Key(String),
-    Index(usize),
-}
-
-enum TomlNode<'a> {
-    Table(&'a dyn TableLike),
-    Array(&'a ArrayOfTables),
-}
-
-fn toml_candidates<'a>(
-    item: &'a Item,
-    segments: &[KeySegment],
-) -> Vec<(Vec<TomlStep>, &'a dyn TableLike)> {
-    let Some(root) = item.as_table_like() else {
-        return Vec::new();
-    };
-    let mut current: Vec<(Vec<TomlStep>, TomlNode<'a>)> = vec![(Vec::new(), TomlNode::Table(root))];
-    for segment in segments {
-        let mut next = Vec::new();
-        for (path, node) in current {
-            match (segment, node) {
-                (KeySegment::Name(name), TomlNode::Table(table)) => {
-                    if let Some(child) = table.get(name) {
-                        let mut path = path;
-                        path.push(TomlStep::Key(name.clone()));
-                        push_toml_node(&mut next, path, child);
-                    }
-                }
-                (KeySegment::Wildcard, TomlNode::Table(table)) => {
-                    for (name, child) in table.iter() {
-                        let mut path = path.clone();
-                        path.push(TomlStep::Key(name.to_owned()));
-                        push_toml_node(&mut next, path, child);
-                    }
-                }
-                (KeySegment::Wildcard, TomlNode::Array(array)) => {
-                    for (index, table) in array.iter().enumerate() {
-                        let mut path = path.clone();
-                        path.push(TomlStep::Index(index));
-                        next.push((path, TomlNode::Table(table)));
-                    }
-                }
-                (KeySegment::Name(_), TomlNode::Array(_)) => {}
-            }
+        DocumentError::Json(message) => {
+            Error::Repository(format!("`{label}` is not valid JSON: {message}"))
         }
-        current = next;
-    }
-    current
-        .into_iter()
-        .filter_map(|(path, node)| match node {
-            TomlNode::Table(table) => Some((path, table)),
-            TomlNode::Array(_) => None,
-        })
-        .collect()
-}
-
-fn push_toml_node<'a>(
-    next: &mut Vec<(Vec<TomlStep>, TomlNode<'a>)>,
-    path: Vec<TomlStep>,
-    child: &'a Item,
-) {
-    if let Some(table) = child.as_table_like() {
-        next.push((path, TomlNode::Table(table)));
-    } else if let Some(array) = child.as_array_of_tables() {
-        next.push((path, TomlNode::Array(array)));
-    }
-}
-
-fn toml_object_mut<'a>(item: &'a mut Item, path: &[TomlStep]) -> Option<&'a mut dyn TableLike> {
-    let Some((first, rest)) = path.split_first() else {
-        return item.as_table_like_mut();
-    };
-    match first {
-        TomlStep::Key(name) => toml_object_mut(item.as_table_like_mut()?.get_mut(name)?, rest),
-        TomlStep::Index(position) => {
-            let table = item.as_array_of_tables_mut()?.get_mut(*position)?;
-            toml_table_mut(table, rest)
+        DocumentError::NoLockfileEntry(key) => {
+            Error::Repository(format!("lockfile `{label}` has no entry matching `{key}`"))
         }
-    }
-}
-
-fn toml_table_mut<'a>(table: &'a mut Table, path: &[TomlStep]) -> Option<&'a mut dyn TableLike> {
-    let Some((first, rest)) = path.split_first() else {
-        return Some(table);
-    };
-    match first {
-        TomlStep::Key(name) => toml_object_mut(table.get_mut(name)?, rest),
-        TomlStep::Index(_) => None,
-    }
-}
-
-fn toml_matches(table: &dyn TableLike, rule: &LockfileTarget) -> bool {
-    rule.r#where
-        .iter()
-        .all(|(field, value)| table.get(field).and_then(Item::as_str) == Some(value.as_str()))
-        && rule.absent.iter().all(|field| table.get(field).is_none())
-}
-
-fn set_lockfile_json(
-    document: &mut serde_json::Value,
-    rule: &LockfileTarget,
-    next: &Version,
-) -> Result<(), Error> {
-    let (field, path) = lockfile_path_json(document, rule)?;
-    let mut current = document;
-    for name in &path {
-        current = current
-            .as_object_mut()
-            .and_then(|object| object.get_mut(name))
-            .ok_or_else(|| no_lockfile_entry(rule))?;
-    }
-    let object = current
-        .as_object_mut()
-        .ok_or_else(|| no_lockfile_entry(rule))?;
-    object.insert(field, serde_json::Value::String(next.to_string()));
-    Ok(())
-}
-
-fn lockfile_path_json(
-    value: &serde_json::Value,
-    rule: &LockfileTarget,
-) -> Result<(String, Vec<String>), Error> {
-    let (field, parents) = lockfile_field(rule)?;
-    let candidates: Vec<(Vec<String>, &serde_json::Value)> = json_candidates(value, parents)
-        .into_iter()
-        .filter(|(_, candidate)| json_matches(candidate, rule))
-        .collect();
-    match candidates.len() {
-        0 => Err(no_lockfile_entry(rule)),
-        1 => candidates
-            .into_iter()
-            .next()
-            .map(|(path, _)| (field, path))
-            .ok_or_else(|| no_lockfile_entry(rule)),
-        count => Err(several_lockfile_entries(rule, count)),
-    }
-}
-
-fn json_candidates<'a>(
-    value: &'a serde_json::Value,
-    segments: &[KeySegment],
-) -> Vec<(Vec<String>, &'a serde_json::Value)> {
-    let mut current = vec![(Vec::new(), value)];
-    for segment in segments {
-        let mut next = Vec::new();
-        for (path, value) in current {
-            let Some(object) = value.as_object() else {
-                continue;
-            };
-            match segment {
-                KeySegment::Name(name) => {
-                    if let Some(child) = object.get(name) {
-                        let mut path = path;
-                        path.push(name.clone());
-                        next.push((path, child));
-                    }
-                }
-                KeySegment::Wildcard => {
-                    for (name, child) in object {
-                        let mut path = path.clone();
-                        path.push(name.clone());
-                        next.push((path, child));
-                    }
-                }
-            }
+        DocumentError::SeveralLockfileEntries { key, count } => Error::Repository(format!(
+            "lockfile `{label}` matches {count} entries for `{key}`; expected 1"
+        )),
+        DocumentError::LockfileFormat => Error::Config(format!(
+            "`{label}`: lockfile format must be `toml` or `json`"
+        )),
+        DocumentError::Serialize(message) => {
+            Error::Environment(format!("failed to serialize `{label}`: {message}"))
         }
-        current = next;
+        other => Error::Repository(format!("`{label}`: {other}")),
     }
-    current
-}
-
-fn json_matches(value: &serde_json::Value, rule: &LockfileTarget) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
-    };
-    rule.r#where.iter().all(|(field, expected)| {
-        object.get(field).and_then(serde_json::Value::as_str) == Some(expected.as_str())
-    }) && rule.absent.iter().all(|field| !object.contains_key(field))
-}
-
-fn lockfile_field(rule: &LockfileTarget) -> Result<(String, &[KeySegment]), Error> {
-    let key = &rule.key;
-    let Some((last, parents)) = key.segments().split_last() else {
-        return Err(Error::Config(format!("`{}` is empty", key.as_str())));
-    };
-    let KeySegment::Name(field) = last else {
-        return Err(Error::Config(format!(
-            "`{}` ends with a wildcard",
-            key.as_str()
-        )));
-    };
-    Ok((field.clone(), parents))
-}
-
-fn no_lockfile_entry(rule: &LockfileTarget) -> Error {
-    Error::Repository(format!(
-        "lockfile `{}` has no entry matching `{}`",
-        rule.relative.display(),
-        rule.key.as_str()
-    ))
-}
-
-fn several_lockfile_entries(rule: &LockfileTarget, count: usize) -> Error {
-    Error::Repository(format!(
-        "lockfile `{}` matches {count} entries for `{}`; expected 1",
-        rule.relative.display(),
-        rule.key.as_str()
-    ))
 }
 
 fn run_changelog(
@@ -1460,24 +1223,6 @@ fn next_version(plan: &Plan) -> Result<&Version, Error> {
     plan.next
         .as_ref()
         .ok_or_else(|| Error::Repository("no release to apply".to_owned()))
-}
-
-fn parse_toml(text: &str, relative: &Path) -> Result<DocumentMut, Error> {
-    text.parse::<DocumentMut>().map_err(|error| {
-        Error::Repository(format!(
-            "`{}` is not valid TOML: {error}",
-            relative.display()
-        ))
-    })
-}
-
-fn parse_json(text: &str, relative: &Path) -> Result<serde_json::Value, Error> {
-    serde_json::from_str(text).map_err(|error| {
-        Error::Repository(format!(
-            "`{}` is not valid JSON: {error}",
-            relative.display()
-        ))
-    })
 }
 
 fn read_text(path: &Path, relative: &Path) -> Result<String, Error> {

@@ -1,12 +1,13 @@
 //! Addresses and rewrites version fields in TOML, JSON, and regex documents.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use fsconventions::{Key, KeySegment, TargetFormat};
 use regex::Regex;
 use semver::Version;
 use serde_json::Value;
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 /// A version target: a format plus the key or pattern that locates the version.
 #[derive(Debug, Clone, Copy)]
@@ -251,6 +252,278 @@ fn set_json(value: &mut Value, key: &Key, next: &Version) -> Result<(), Error> {
     Ok(())
 }
 
+/// Rewrites the single lockfile entry a key and field match select.
+pub fn rewrite_lockfile(
+    text: &str,
+    format: TargetFormat,
+    key: &str,
+    r#where: &BTreeMap<String, String>,
+    absent: &[String],
+    next: &Version,
+) -> Result<String, Error> {
+    let key = parse_key(key)?;
+    match format {
+        TargetFormat::Toml => {
+            let mut document = parse_toml(text)?;
+            set_lockfile_toml(&mut document, &key, r#where, absent, next)?;
+            Ok(document.to_string())
+        }
+        TargetFormat::Json => {
+            let mut document = parse_json(text)?;
+            set_lockfile_json(&mut document, &key, r#where, absent, next)?;
+            serialize_json(&document)
+        }
+        TargetFormat::Regex => Err(Error::LockfileFormat),
+    }
+}
+
+#[derive(Clone)]
+enum TomlStep {
+    Key(String),
+    Index(usize),
+}
+
+enum TomlNode<'a> {
+    Table(&'a dyn TableLike),
+    Array(&'a ArrayOfTables),
+}
+
+fn lockfile_field(key: &Key) -> Result<(String, &[KeySegment]), Error> {
+    let Some((last, parents)) = key.segments().split_last() else {
+        return Err(Error::EmptyKey {
+            key: key.as_str().to_owned(),
+        });
+    };
+    let KeySegment::Name(field) = last else {
+        return Err(Error::WildcardField {
+            key: key.as_str().to_owned(),
+        });
+    };
+    Ok((field.clone(), parents))
+}
+
+fn set_lockfile_toml(
+    document: &mut DocumentMut,
+    key: &Key,
+    r#where: &BTreeMap<String, String>,
+    absent: &[String],
+    next: &Version,
+) -> Result<(), Error> {
+    let (field, path) = lockfile_path_toml(document.as_item(), key, r#where, absent)?;
+    let table = toml_object_mut(document.as_item_mut(), &path)
+        .ok_or_else(|| Error::NoLockfileEntry(key.as_str().to_owned()))?;
+    let mut value = toml_edit::Value::from(next.to_string());
+    if let Some(old) = table.get(&field).and_then(Item::as_value) {
+        *value.decor_mut() = old.decor().clone();
+    }
+    table.insert(&field, Item::Value(value));
+    Ok(())
+}
+
+fn lockfile_path_toml(
+    item: &Item,
+    key: &Key,
+    r#where: &BTreeMap<String, String>,
+    absent: &[String],
+) -> Result<(String, Vec<TomlStep>), Error> {
+    let (field, parents) = lockfile_field(key)?;
+    let candidates: Vec<(Vec<TomlStep>, &dyn TableLike)> = toml_candidates(item, parents)
+        .into_iter()
+        .filter(|(_, candidate)| toml_matches(*candidate, r#where, absent))
+        .collect();
+    match candidates.len() {
+        0 => Err(Error::NoLockfileEntry(key.as_str().to_owned())),
+        1 => candidates
+            .into_iter()
+            .next()
+            .map(|(path, _)| (field, path))
+            .ok_or_else(|| Error::NoLockfileEntry(key.as_str().to_owned())),
+        count => Err(Error::SeveralLockfileEntries {
+            key: key.as_str().to_owned(),
+            count,
+        }),
+    }
+}
+
+fn toml_candidates<'a>(
+    item: &'a Item,
+    segments: &[KeySegment],
+) -> Vec<(Vec<TomlStep>, &'a dyn TableLike)> {
+    let Some(root) = item.as_table_like() else {
+        return Vec::new();
+    };
+    let mut current: Vec<(Vec<TomlStep>, TomlNode<'a>)> = vec![(Vec::new(), TomlNode::Table(root))];
+    for segment in segments {
+        let mut next = Vec::new();
+        for (path, node) in current {
+            match (segment, node) {
+                (KeySegment::Name(name), TomlNode::Table(table)) => {
+                    if let Some(child) = table.get(name) {
+                        let mut path = path;
+                        path.push(TomlStep::Key(name.clone()));
+                        push_toml_node(&mut next, path, child);
+                    }
+                }
+                (KeySegment::Wildcard, TomlNode::Table(table)) => {
+                    for (name, child) in table.iter() {
+                        let mut path = path.clone();
+                        path.push(TomlStep::Key(name.to_owned()));
+                        push_toml_node(&mut next, path, child);
+                    }
+                }
+                (KeySegment::Wildcard, TomlNode::Array(array)) => {
+                    for (index, table) in array.iter().enumerate() {
+                        let mut path = path.clone();
+                        path.push(TomlStep::Index(index));
+                        next.push((path, TomlNode::Table(table)));
+                    }
+                }
+                (KeySegment::Name(_), TomlNode::Array(_)) => {}
+            }
+        }
+        current = next;
+    }
+    current
+        .into_iter()
+        .filter_map(|(path, node)| match node {
+            TomlNode::Table(table) => Some((path, table)),
+            TomlNode::Array(_) => None,
+        })
+        .collect()
+}
+
+fn push_toml_node<'a>(
+    next: &mut Vec<(Vec<TomlStep>, TomlNode<'a>)>,
+    path: Vec<TomlStep>,
+    child: &'a Item,
+) {
+    if let Some(table) = child.as_table_like() {
+        next.push((path, TomlNode::Table(table)));
+    } else if let Some(array) = child.as_array_of_tables() {
+        next.push((path, TomlNode::Array(array)));
+    }
+}
+
+fn toml_object_mut<'a>(item: &'a mut Item, path: &[TomlStep]) -> Option<&'a mut dyn TableLike> {
+    let Some((first, rest)) = path.split_first() else {
+        return item.as_table_like_mut();
+    };
+    match first {
+        TomlStep::Key(name) => toml_object_mut(item.as_table_like_mut()?.get_mut(name)?, rest),
+        TomlStep::Index(position) => {
+            let table = item.as_array_of_tables_mut()?.get_mut(*position)?;
+            toml_table_mut(table, rest)
+        }
+    }
+}
+
+fn toml_table_mut<'a>(table: &'a mut Table, path: &[TomlStep]) -> Option<&'a mut dyn TableLike> {
+    let Some((first, rest)) = path.split_first() else {
+        return Some(table);
+    };
+    match first {
+        TomlStep::Key(name) => toml_object_mut(table.get_mut(name)?, rest),
+        TomlStep::Index(_) => None,
+    }
+}
+
+fn toml_matches(
+    table: &dyn TableLike,
+    r#where: &BTreeMap<String, String>,
+    absent: &[String],
+) -> bool {
+    r#where
+        .iter()
+        .all(|(field, value)| table.get(field).and_then(Item::as_str) == Some(value.as_str()))
+        && absent.iter().all(|field| table.get(field).is_none())
+}
+
+fn set_lockfile_json(
+    document: &mut Value,
+    key: &Key,
+    r#where: &BTreeMap<String, String>,
+    absent: &[String],
+    next: &Version,
+) -> Result<(), Error> {
+    let (field, path) = lockfile_path_json(document, key, r#where, absent)?;
+    let mut current = document;
+    for name in &path {
+        current = current
+            .as_object_mut()
+            .and_then(|object| object.get_mut(name))
+            .ok_or_else(|| Error::NoLockfileEntry(key.as_str().to_owned()))?;
+    }
+    let object = current
+        .as_object_mut()
+        .ok_or_else(|| Error::NoLockfileEntry(key.as_str().to_owned()))?;
+    object.insert(field, Value::String(next.to_string()));
+    Ok(())
+}
+
+fn lockfile_path_json(
+    value: &Value,
+    key: &Key,
+    r#where: &BTreeMap<String, String>,
+    absent: &[String],
+) -> Result<(String, Vec<String>), Error> {
+    let (field, parents) = lockfile_field(key)?;
+    let candidates: Vec<(Vec<String>, &Value)> = json_candidates(value, parents)
+        .into_iter()
+        .filter(|(_, candidate)| json_matches(candidate, r#where, absent))
+        .collect();
+    match candidates.len() {
+        0 => Err(Error::NoLockfileEntry(key.as_str().to_owned())),
+        1 => candidates
+            .into_iter()
+            .next()
+            .map(|(path, _)| (field, path))
+            .ok_or_else(|| Error::NoLockfileEntry(key.as_str().to_owned())),
+        count => Err(Error::SeveralLockfileEntries {
+            key: key.as_str().to_owned(),
+            count,
+        }),
+    }
+}
+
+fn json_candidates<'a>(value: &'a Value, segments: &[KeySegment]) -> Vec<(Vec<String>, &'a Value)> {
+    let mut current = vec![(Vec::new(), value)];
+    for segment in segments {
+        let mut next = Vec::new();
+        for (path, value) in current {
+            let Some(object) = value.as_object() else {
+                continue;
+            };
+            match segment {
+                KeySegment::Name(name) => {
+                    if let Some(child) = object.get(name) {
+                        let mut path = path;
+                        path.push(name.clone());
+                        next.push((path, child));
+                    }
+                }
+                KeySegment::Wildcard => {
+                    for (name, child) in object {
+                        let mut path = path.clone();
+                        path.push(name.clone());
+                        next.push((path, child));
+                    }
+                }
+            }
+        }
+        current = next;
+    }
+    current
+}
+
+fn json_matches(value: &Value, r#where: &BTreeMap<String, String>, absent: &[String]) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    r#where.iter().all(|(field, expected)| {
+        object.get(field).and_then(Value::as_str) == Some(expected.as_str())
+    }) && absent.iter().all(|field| !object.contains_key(field))
+}
+
 /// A document or target failure, before a caller adds its file label.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -313,6 +586,20 @@ pub enum Error {
     /// A regex target has no first capture.
     #[error("has no first capture in `{0}`")]
     NoCapture(String),
+    /// A lockfile rule matched no entry.
+    #[error("has no entry matching `{0}`")]
+    NoLockfileEntry(String),
+    /// A lockfile rule matched more than one entry.
+    #[error("matches {count} entries for `{key}`; expected 1")]
+    SeveralLockfileEntries {
+        /// The key as written.
+        key: String,
+        /// How many entries matched.
+        count: usize,
+    },
+    /// A lockfile rule asked for a regex format.
+    #[error("lockfile format must be `toml` or `json`")]
+    LockfileFormat,
 }
 
 #[cfg(test)]
@@ -378,5 +665,92 @@ mod tests {
 
         let error = target.read(text).unwrap_err();
         assert!(matches!(error, Error::Ambiguous { count: 2, .. }));
+    }
+
+    #[test]
+    fn a_lockfile_rule_updates_one_toml_entry() {
+        let text = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"other\"\nversion = \"2.0.0\"\n";
+        let mut r#where = BTreeMap::new();
+        r#where.insert("name".to_owned(), "demo".to_owned());
+
+        let updated = rewrite_lockfile(
+            text,
+            TargetFormat::Toml,
+            "package.*.version",
+            &r#where,
+            &[],
+            &version("1.1.0"),
+        )
+        .unwrap();
+
+        assert!(
+            updated.contains("name = \"demo\"\nversion = \"1.1.0\""),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("name = \"other\"\nversion = \"2.0.0\""),
+            "{updated}"
+        );
+    }
+
+    #[test]
+    fn a_lockfile_rule_updates_one_json_entry() {
+        let text = "{\n  \"packages\": {\n    \"node_modules/demo\": { \"version\": \"1.0.0\" },\n    \"node_modules/other\": { \"version\": \"2.0.0\" }\n  }\n}";
+        let updated = rewrite_lockfile(
+            text,
+            TargetFormat::Json,
+            r#"packages["node_modules/demo"].version"#,
+            &BTreeMap::new(),
+            &[],
+            &version("1.1.0"),
+        )
+        .unwrap();
+
+        assert!(
+            updated.contains("\"node_modules/demo\": {\n      \"version\": \"1.1.0\""),
+            "{updated}"
+        );
+        assert!(updated.contains("\"version\": \"2.0.0\""), "{updated}");
+    }
+
+    #[test]
+    fn a_lockfile_rule_with_no_match_reports_it() {
+        let text = "version = 4\n\n[[package]]\nname = \"other\"\nversion = \"2.0.0\"\n";
+        let mut r#where = BTreeMap::new();
+        r#where.insert("name".to_owned(), "demo".to_owned());
+
+        let error = rewrite_lockfile(
+            text,
+            TargetFormat::Toml,
+            "package.*.version",
+            &r#where,
+            &[],
+            &version("1.1.0"),
+        )
+        .unwrap_err();
+
+        assert!(matches!(error, Error::NoLockfileEntry(_)));
+    }
+
+    #[test]
+    fn a_lockfile_rule_matching_several_entries_reports_it() {
+        let text = "version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n\n[[package]]\nname = \"demo\"\nversion = \"0.9.0\"\n";
+        let mut r#where = BTreeMap::new();
+        r#where.insert("name".to_owned(), "demo".to_owned());
+
+        let error = rewrite_lockfile(
+            text,
+            TargetFormat::Toml,
+            "package.*.version",
+            &r#where,
+            &[],
+            &version("1.1.0"),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::SeveralLockfileEntries { count: 2, .. }
+        ));
     }
 }
