@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.1.0] - 2026-12-04
 
 ### Added
 
@@ -24,3 +24,4 @@
 - preserve comments and resume partial version writes ([`b43a75a`](https://github.com/invictrae/fsconventions/commit/b43a75adbbed20e40fd58b630899a580e4781c2b))
 - treat a CRLF checkout as clean ([`a786f2c`](https://github.com/invictrae/fsconventions/commit/a786f2c58acf544bf2568c02a22832bc55b3ecf8))
 - skip ignored files when checking the worktree ([`9ea2696`](https://github.com/invictrae/fsconventions/commit/9ea26962b21ec99584962175198cc4f4d40c3fbf))
+
