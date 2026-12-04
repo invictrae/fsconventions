@@ -24,7 +24,7 @@ fsversion --package api --changelog --commit --tag
 
 ## Configuration
 
-All three tools read one optional `conventions.toml`. A misspelled section or key stops the tool with an error.
+All three tools read one optional `conventions.toml`.
 
 The `[commit]` section:
 
@@ -122,7 +122,7 @@ tag-template = "{package}-v{version}"
 first-version = "0.1.0"
 ```
 
-The worktree must be clean outside the files this run writes. `--tag` requires `--commit`. If a run fails, run it again; completed steps are skipped.
+The worktree must be clean outside the files this run writes. `--tag` requires `--commit`.
 
 ## Changelogs
 
@@ -141,8 +141,6 @@ Without `--version` it renders unreleased commits. The section collects commits 
 ```sh
 fscommit --edit "$1"
 ```
-
-A clean message prints nothing and exits 0. Problems print one line each and exit 1. Bad arguments or config exit 2; unreadable files exit 3.
 
 ## License
 
