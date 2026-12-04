@@ -279,7 +279,7 @@ fn help_and_version_exit_zero() {
 
     let version = run(directory.path(), &["-V"], None).unwrap();
     assert_eq!(code(&version), 0);
-    assert!(stdout(&version).contains("fscommit 0.1.0"));
+    assert!(stdout(&version).contains(&format!("fscommit {}", env!("CARGO_PKG_VERSION"))));
 }
 
 #[test]
