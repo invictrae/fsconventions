@@ -13,7 +13,7 @@ use crate::Error;
 
 /// The eleven default commit types.
 pub const DEFAULT_TYPES: [&str; 11] = [
-    "build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test",
+    "build", "chore", "docs", "feat", "fix", "ops", "perf", "refactor", "revert", "style", "test",
 ];
 
 const TOP_LEVEL_KEYS: [&str; 3] = ["commit", "changelog", "version"];

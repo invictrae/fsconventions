@@ -28,7 +28,7 @@ The `[commit]` section:
 
 ```toml
 [commit]
-types = ["build", "chore", "ci", "docs", "feat", "fix", "perf", "refactor", "revert", "style", "test"]
+types = ["build", "chore", "docs", "feat", "fix", "ops", "perf", "refactor", "revert", "style", "test"]
 scopes = []                # empty accepts any non-empty scope
 header-length = 100
 body-line-length = 100

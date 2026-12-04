@@ -5,10 +5,10 @@
 types = [
   "build",
   "chore",
-  "ci",
   "docs",
   "feat",
   "fix",
+  "ops",
   "perf",
   "refactor",
   "revert",
