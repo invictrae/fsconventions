@@ -1,5 +1,7 @@
 # fsconventions
 
+[![CI](https://img.shields.io/github/actions/workflow/status/invictrae/fsconventions/ci.yml?branch=main)](https://github.com/invictrae/fsconventions/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/fsconventions.svg)](https://crates.io/crates/fsconventions)
+
 A modular suite of Rust tools for Conventional Commits.
 
 - `fscommit` checks commit messages.
