@@ -2,6 +2,9 @@
 name = "fsversion"
 version = "0.1.0"
 description = "Computes the next version and releases one package."
+readme = "README.md"
+keywords = ["versioning", "semver", "release", "conventional-commits", "git"]
+categories = ["command-line-utilities", "development-tools"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

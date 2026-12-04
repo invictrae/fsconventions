@@ -2,6 +2,9 @@
 name = "fsconventions"
 version = "0.1.0"
 description = "Shared commit grammar, bump policy, tag templates, config, and diagnostics for the fsconventions suite."
+readme = "README.md"
+keywords = ["conventional-commits", "commit-message", "changelog", "semver", "configuration"]
+categories = ["development-tools", "config", "parsing"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

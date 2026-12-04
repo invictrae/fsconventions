@@ -2,6 +2,9 @@
 name = "fschangelog"
 version = "0.1.0"
 description = "Render changelog sections from git history."
+readme = "README.md"
+keywords = ["changelog", "conventional-commits", "git", "release", "markdown"]
+categories = ["command-line-utilities", "development-tools", "text-processing"]
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
