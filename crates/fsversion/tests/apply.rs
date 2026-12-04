@@ -1513,7 +1513,7 @@ fn a_first_release_commits_the_package_and_version() {
             .message_raw()
             .unwrap()
             .to_string(),
-        "chore(release): 0.1.0\n"
+        "chore(release): demo 0.1.0\n"
     );
 }
 

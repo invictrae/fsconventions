@@ -641,7 +641,7 @@ fn slash(path: &Path) -> String {
 fn release_subject(plan: &Plan) -> Result<String, Error> {
     let next = next_version(plan)?;
     Ok(plan.current.as_ref().map_or_else(
-        || format!("chore(release): {next}"),
+        || format!("chore(release): {} {next}", plan.package),
         |current| format!("chore(release): {} {current} -> {next}", plan.package),
     ))
 }
