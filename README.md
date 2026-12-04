@@ -1,6 +1,6 @@
 # fsconventions
 
-[![CI](https://img.shields.io/github/actions/workflow/status/invictrae/fsconventions/ci.yml?branch=main)](https://github.com/invictrae/fsconventions/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/fsconventions.svg)](https://crates.io/crates/fsconventions)
+[![CI](https://img.shields.io/github/actions/workflow/status/invictrae/fsconventions/ci.yml?branch=main)](https://github.com/invictrae/fsconventions/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/fsconventions.svg)](https://crates.io/crates/fsconventions) [![stars](https://img.shields.io/github/stars/invictrae/fsconventions.svg)](https://github.com/invictrae/fsconventions/stargazers) [![issues](https://img.shields.io/github/issues/invictrae/fsconventions.svg)](https://github.com/invictrae/fsconventions/issues) [![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-%23FE5196?logo=conventionalcommits&logoColor=white)](https://conventionalcommits.org)
 
 A modular suite of Rust tools for Conventional Commits.
 
