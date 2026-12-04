@@ -1,3 +1,9 @@
+## [0.1.2](https://github.com/invictrae/fsconventions/compare/fscommit-v0.1.1...fscommit-v0.1.2) - 2026-12-04
+
+### Fixed
+
+- derive the version test from the package version ([`7bf9c7b`](https://github.com/invictrae/fsconventions/commit/7bf9c7b2f57aeac03bb159884c464a466cc34864))
+
 ## [0.1.1](https://github.com/invictrae/fsconventions/compare/fscommit-v0.1.0...fscommit-v0.1.1) - 2026-12-04
 
 ### Fixed

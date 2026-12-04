@@ -1,6 +1,6 @@
 [package]
 name = "fscommit"
-version = "0.1.1"
+version = "0.1.2"
 description = "Lint commit messages against Conventional Commits."
 readme = "README.md"
 keywords = ["conventional-commits", "commit-message", "lint", "git", "hook"]
