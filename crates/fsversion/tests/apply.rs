@@ -1019,7 +1019,7 @@ fn commit_creates_one_release_commit_with_the_configured_identity() {
     let commit = repo.head_commit().unwrap();
     assert_eq!(
         commit.message_raw().unwrap().to_string(),
-        "chore(release): 1.1.0\n"
+        "chore(release): demo 1.0.0 -> 1.1.0\n"
     );
     assert_eq!(
         commit.parent_ids().map(gix::Id::detach).collect::<Vec<_>>(),
@@ -1423,7 +1423,7 @@ fn a_rerun_after_a_failed_tag_completes_without_duplicating_the_commit() {
             .message_raw()
             .unwrap()
             .to_string(),
-        "chore(release): 1.1.0\n"
+        "chore(release): demo 1.0.0 -> 1.1.0\n"
     );
     let id = repo.rev_parse_single("refs/tags/v1.1.0").unwrap().detach();
     assert_eq!(
@@ -1442,7 +1442,7 @@ fn dry_run_reports_the_commit_and_tag_without_writing() {
     assert!(output.status.success(), "{}", stderr(&output));
     let diagnostics = stderr(&output);
     assert!(
-        diagnostics.contains("would commit chore(release): 1.1.0"),
+        diagnostics.contains("would commit chore(release): demo 1.0.0 -> 1.1.0"),
         "{diagnostics}"
     );
     assert!(diagnostics.contains("would tag v1.1.0"), "{diagnostics}");
