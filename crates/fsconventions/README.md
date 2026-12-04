@@ -1,6 +1,6 @@
 # fsconventions
 
-[![crates.io](https://img.shields.io/crates/v/fsconventions.svg)](https://crates.io/crates/fsconventions) [![downloads](https://img.shields.io/crates/d/fsconventions.svg)](https://crates.io/crates/fsconventions) [![msrv](https://img.shields.io/crates/msrv/fsconventions.svg)](https://crates.io/crates/fsconventions) [![docs.rs](https://img.shields.io/docsrs/fsconventions.svg)](https://docs.rs/fsconventions) [![license](https://img.shields.io/crates/l/fsconventions.svg)](https://crates.io/crates/fsconventions)
+[![crates.io](https://img.shields.io/crates/v/fsconventions.svg)](https://crates.io/crates/fsconventions) [![docs.rs](https://img.shields.io/docsrs/fsconventions.svg)](https://docs.rs/fsconventions) [![license](https://img.shields.io/crates/l/fsconventions.svg)](https://crates.io/crates/fsconventions)
 
 Shared library for the fsconventions suite. It parses Conventional Commit messages, reads the `conventions.toml` schema, classifies version bumps, and plans releases.
 
