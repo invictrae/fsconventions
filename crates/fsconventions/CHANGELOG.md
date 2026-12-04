@@ -1,4 +1,4 @@
-## [Unreleased]
+## [0.1.0] - 2026-12-04
 
 ### Added
 
@@ -28,3 +28,4 @@
 - advance past a template placeholder ([`1c83bd3`](https://github.com/invictrae/fsconventions/commit/1c83bd35b4ff622abd965eb152095082062cb561))
 - restore a target that a revert of a revert restores ([`6726c00`](https://github.com/invictrae/fsconventions/commit/6726c00882be459bb2f2633b2ef53f13f7fb6775))
 - report the nested package path and a file in its place ([`95efa02`](https://github.com/invictrae/fsconventions/commit/95efa02b43eb4e6ce3edd8f0697ac2b42ddbb55b))
+
