@@ -2,11 +2,11 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/invictrae/fsconventions/ci.yml?branch=main)](https://github.com/invictrae/fsconventions/actions/workflows/ci.yml) [![license](https://img.shields.io/crates/l/fsconventions.svg)](https://crates.io/crates/fsconventions)
 
-A modular suite of Rust tools for Conventional Commits.
+A modular suite of Rust tools for software conventions.
 
-- `fscommit` checks commit messages.
-- `fschangelog` writes changelog sections from git history.
-- `fsversion` computes the next version and releases one package.
+- `fscommit` checks commit messages against [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+- `fschangelog` writes [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) sections from git history.
+- `fsversion` computes the next [SemVer](https://semver.org/) version and releases one package.
 
 ## Getting started
 

@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/fschangelog.svg)](https://crates.io/crates/fschangelog) [![docs.rs](https://img.shields.io/docsrs/fschangelog.svg)](https://docs.rs/fschangelog) [![license](https://img.shields.io/crates/l/fschangelog.svg)](https://crates.io/crates/fschangelog)
 
-Prints one changelog section from git history.
+Prints one changelog section from git history, in [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format.
 
 ## Install
 

@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/fscommit.svg)](https://crates.io/crates/fscommit) [![docs.rs](https://img.shields.io/docsrs/fscommit.svg)](https://docs.rs/fscommit) [![license](https://img.shields.io/crates/l/fscommit.svg)](https://crates.io/crates/fscommit)
 
-Checks a commit message against Conventional Commits and the repository's `conventions.toml`.
+Checks a commit message against [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) and the repository's `conventions.toml`.
 
 ## Install
 
