@@ -29,7 +29,7 @@ pub struct Options<'a> {
     pub config: Option<&'a Path>,
     /// The sections to write; duplicates collapse and order is irrelevant.
     pub sections: Vec<Section>,
-    /// Whether differing sections may be replaced.
+    /// Whether an existing config file may be overwritten.
     pub force: bool,
     /// Whether to print the generated document instead of writing it.
     pub dry_run: bool,
