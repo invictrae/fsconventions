@@ -14,7 +14,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    versioning-strategy: lockfile-only
+    versioning-strategy: increase
     commit-message:
       prefix: chore
       include: scope
@@ -23,3 +23,7 @@ updates:
         applies-to: version-updates
         update-types:
           - patch
+      cargo-minors:
+        applies-to: version-updates
+        update-types:
+          - minor
