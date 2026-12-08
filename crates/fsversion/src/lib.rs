@@ -3,7 +3,6 @@
 pub mod apply;
 pub mod dependents;
 mod document;
-pub mod init;
 pub mod plan;
 
 pub use apply::{Failure, apply};

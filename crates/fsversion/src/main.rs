@@ -180,12 +180,17 @@ fn run() -> Result<u8, CliError> {
 }
 
 fn run_init(cwd: &std::path::Path, options: &Options) -> Result<u8, CliError> {
-    fsversion::init::run(
+    fsconventions::init::run(&fsconventions::init::Options {
         cwd,
-        options.config.as_deref(),
-        options.force,
-        options.dry_run,
-    )
+        config: options.config.as_deref(),
+        sections: vec![
+            fsconventions::init::Section::Commit,
+            fsconventions::init::Section::Changelog,
+            fsconventions::init::Section::Version,
+        ],
+        force: options.force,
+        dry_run: options.dry_run,
+    })
     .map_err(|error| CliError {
         code: error.code(),
         message: error.to_string(),

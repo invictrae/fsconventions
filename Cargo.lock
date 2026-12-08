@@ -416,7 +416,6 @@ dependencies = [
  "fschangelog",
  "fsconventions",
  "gix",
- "ignore",
  "regex",
  "semver",
  "serde",
