@@ -398,12 +398,15 @@ dependencies = [
 name = "fsconventions"
 version = "0.1.1"
 dependencies = [
+ "ignore",
  "regex",
  "semver",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]
