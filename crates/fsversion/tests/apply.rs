@@ -171,6 +171,28 @@ fn a_second_run_makes_no_writes() {
     assert_eq!(read(&fixture.path().join("Cargo.lock")).unwrap(), lock);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_shared_repository_index_gets_group_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = cargo_repository().unwrap();
+    let config = fixture.path().join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap_or_default();
+    text.push_str("\n[core]\n\tsharedRepository = group\n");
+    fs::write(&config, text).unwrap();
+
+    let output = run(fixture.path(), &[]).unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    let mode = fs::metadata(fixture.path().join(".git/index"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o600, 0o600, "{mode:o}");
+    assert_eq!(mode & 0o060, 0o060, "{mode:o}");
+}
+
 #[test]
 fn json_manifest_and_npm_lockfiles_are_re_emitted_canonically() {
     let fixture = npm_repository().unwrap();
