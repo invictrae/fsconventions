@@ -1,0 +1,996 @@
+//! Generates a `conventions.toml` from detected Cargo and npm packages.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Component, Path, PathBuf};
+
+use ignore::WalkBuilder;
+
+use crate::{discover_config, worktree_root};
+
+/// A top-level `conventions.toml` table that init can write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Section {
+    /// The `[commit]` table.
+    Commit,
+    /// The `[[changelog.sections]]` tables.
+    Changelog,
+    /// The `[version]` table and its package subtables.
+    Version,
+}
+
+/// Inputs for [`run`].
+pub struct Options<'a> {
+    /// The working directory the repository and config are resolved from.
+    pub cwd: &'a Path,
+    /// An explicit config path, resolved like config loading does.
+    pub config: Option<&'a Path>,
+    /// The sections to write; duplicates collapse and order is irrelevant.
+    pub sections: Vec<Section>,
+    /// Whether differing sections may be replaced.
+    pub force: bool,
+    /// Whether to print the generated document instead of writing it.
+    pub dry_run: bool,
+}
+
+/// Errors produced while generating a config.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    /// The invocation or config file is invalid.
+    #[error("{0}")]
+    Config(String),
+    /// A detected package conflicts with another package or the write target.
+    #[error("{0}")]
+    Repository(String),
+    /// A file or prompt operation failed.
+    #[error("{0}")]
+    Environment(String),
+}
+
+impl Error {
+    /// Returns the process exit code for this error.
+    #[must_use]
+    pub const fn code(&self) -> u8 {
+        match self {
+            Self::Config(_) => 2,
+            Self::Repository(_) => 1,
+            Self::Environment(_) => 3,
+        }
+    }
+}
+
+const CARGO_DEPENDENCY_TABLES: [&str; 6] = [
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+    "target.*.dependencies",
+    "target.*.dev-dependencies",
+    "target.*.build-dependencies",
+];
+
+const NPM_DEPENDENCY_TABLES: [&str; 4] = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+];
+
+struct Target {
+    path: PathBuf,
+    label: String,
+    root: PathBuf,
+}
+
+const ECOSYSTEMS: [Kind; 2] = [Kind::Cargo, Kind::Npm];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Cargo,
+    Npm,
+}
+
+impl Kind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Cargo => "cargo",
+            Self::Npm => "npm",
+        }
+    }
+
+    fn from_number(number: u8) -> Option<Self> {
+        ecosystems()
+            .find(|(value, _)| *value == number)
+            .map(|(_, kind)| kind)
+    }
+}
+
+fn ecosystems() -> impl Iterator<Item = (u8, Kind)> {
+    (1u8..).zip(ECOSYSTEMS)
+}
+
+#[derive(Clone)]
+struct Manifest {
+    kind: Kind,
+    path: PathBuf,
+    directory: PathBuf,
+    name: Option<String>,
+    version: Option<String>,
+    inherited: bool,
+    workspace_root: bool,
+}
+
+struct Candidate {
+    name: String,
+    name_manifest: PathBuf,
+    directory: PathBuf,
+    cargo: Option<PathBuf>,
+    npm: Option<PathBuf>,
+    cargo_version: Option<String>,
+    npm_version: Option<String>,
+}
+
+impl Candidate {
+    fn primary_manifest(&self) -> &Path {
+        self.cargo
+            .as_deref()
+            .or(self.npm.as_deref())
+            .unwrap_or_else(|| Path::new(""))
+    }
+
+    const fn has_manifest(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Cargo => self.cargo.is_some(),
+            Kind::Npm => self.npm.is_some(),
+        }
+    }
+}
+
+struct Scan {
+    manifests: Vec<Manifest>,
+    candidates: Vec<Candidate>,
+    notes: Vec<String>,
+    cargo_workspaces: HashSet<PathBuf>,
+    npm_workspaces: HashSet<PathBuf>,
+}
+
+/// Writes the selected config sections, or prints them under `options.dry_run`.
+///
+/// # Errors
+///
+/// Returns [`Error::Config`] for an invalid write target, [`Error::Repository`]
+/// for a refused or conflicting package, and [`Error::Environment`] when the
+/// repository cannot be read or written.
+pub fn run(options: &Options<'_>) -> Result<(), Error> {
+    let sections = canonical(&options.sections);
+    let target = resolve_target(options.cwd, options.config)?;
+    if target.path.is_dir() {
+        return Err(Error::Config(format!(
+            "cannot write {}: it is a directory",
+            target.label
+        )));
+    }
+    if !options.dry_run && !options.force && target.path.symlink_metadata().is_ok() {
+        return Err(Error::Repository(format!(
+            "cannot write {}: it already exists; pass --force to overwrite",
+            target.label
+        )));
+    }
+
+    let mut packages = Vec::new();
+    let mut cargo_workspaces = HashSet::new();
+    let mut npm_workspaces = HashSet::new();
+    if sections.contains(&Section::Version) {
+        let scan = scan(&target.root)?;
+        print_detected(&scan.candidates);
+        let interactive = io::stdin().is_terminal();
+        if interactive && scan.candidates.is_empty() {
+            eprintln!("No Cargo.toml or package.json found.");
+            eprintln!();
+        }
+        for note in &scan.notes {
+            eprintln!("{note}");
+        }
+
+        let detected = detected_kinds(&scan.candidates);
+        let selection = if interactive {
+            prompt(&detected)?
+        } else {
+            Some(detected.clone())
+        };
+        let Some(selection) = selection else {
+            eprintln!("nothing written");
+            return Ok(());
+        };
+        if !interactive && detected.is_empty() {
+            eprintln!("No Cargo.toml or package.json found; nothing written.");
+            return Ok(());
+        }
+        for kind in ECOSYSTEMS {
+            if selection.contains(&kind) && !detected.contains(&kind) {
+                let label = kind.label();
+                eprintln!("no {label} manifests found; no {label} package written");
+            }
+        }
+
+        let selected: Vec<Manifest> = scan
+            .manifests
+            .iter()
+            .filter(|manifest| selection.contains(&manifest.kind))
+            .cloned()
+            .collect();
+        let mut filtered_notes = Vec::new();
+        packages = group(&selected, &mut filtered_notes);
+        for note in &filtered_notes {
+            if !scan.notes.contains(note) {
+                eprintln!("{note}");
+            }
+        }
+
+        validate(&packages, &target.label)?;
+        cargo_workspaces = scan.cargo_workspaces;
+        npm_workspaces = scan.npm_workspaces;
+    }
+
+    let text = template(
+        &sections,
+        &packages,
+        &target.root,
+        &cargo_workspaces,
+        &npm_workspaces,
+    );
+    if options.dry_run {
+        print!("{text}");
+        io::stdout().flush().map_err(|source| {
+            Error::Environment(format!("failed to write the config: {source}"))
+        })?;
+        return Ok(());
+    }
+    write_atomic(&target.path, &text)?;
+    eprintln!("wrote {}", target.label);
+    Ok(())
+}
+
+fn canonical(sections: &[Section]) -> Vec<Section> {
+    let mut sections = sections.to_vec();
+    sections.sort_unstable();
+    sections.dedup();
+    sections
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<(), Error> {
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|source| {
+        Error::Environment(format!(
+            "failed to create a temporary file next to `{}`: {source}",
+            path.display()
+        ))
+    })?;
+    temporary.write_all(contents.as_bytes()).map_err(|source| {
+        Error::Environment(format!("failed to write `{}`: {source}", path.display()))
+    })?;
+    if let Ok(metadata) = fs::metadata(path) {
+        fs::set_permissions(temporary.path(), metadata.permissions()).ok();
+    }
+    temporary.persist(path).map_err(|error| {
+        Error::Environment(format!(
+            "failed to replace `{}`: {}",
+            path.display(),
+            error.error
+        ))
+    })?;
+    Ok(())
+}
+
+fn resolve_target(cwd: &Path, config: Option<&Path>) -> Result<Target, Error> {
+    let worktree = worktree_root(cwd);
+    let root = worktree.clone().unwrap_or_else(|| cwd.to_path_buf());
+    if let Some(config) = config {
+        let path = if config.is_absolute() {
+            config.to_path_buf()
+        } else {
+            cwd.join(config)
+        };
+        let path = normalize_lexically(&path);
+        let label = relative_label(&path, &root);
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.is_dir() {
+            return Err(Error::Config(format!(
+                "cannot write {label}: its directory does not exist"
+            )));
+        }
+        if let Some(worktree) = &worktree {
+            let name = path.file_name().ok_or_else(|| {
+                Error::Config(format!(
+                    "cannot write {label}: it is outside the worktree {}",
+                    worktree.display()
+                ))
+            })?;
+            let canonical = fs::canonicalize(parent)
+                .map_err(|source| {
+                    Error::Environment(format!(
+                        "failed to resolve `{}`: {source}",
+                        parent.display()
+                    ))
+                })?
+                .join(name);
+            let canonical_root = fs::canonicalize(worktree).map_err(|source| {
+                Error::Environment(format!(
+                    "failed to resolve `{}`: {source}",
+                    worktree.display()
+                ))
+            })?;
+            if !canonical.starts_with(&canonical_root) {
+                return Err(Error::Config(format!(
+                    "cannot write {label}: it is outside the worktree {}",
+                    worktree.display()
+                )));
+            }
+        }
+        return Ok(Target { path, label, root });
+    }
+    let path = discover_config(cwd).unwrap_or_else(|| root.join("conventions.toml"));
+    let label = relative_label(&path, &root);
+    Ok(Target { path, label, root })
+}
+
+fn relative_label(path: &Path, root: &Path) -> String {
+    if let Ok(relative) = path.strip_prefix(root) {
+        let label = posix_path(relative);
+        if !label.is_empty() {
+            return label;
+        }
+    }
+    path.display().to_string()
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn posix_path(path: &Path) -> String {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn scan(root: &Path) -> Result<Scan, Error> {
+    let mut manifests = Vec::new();
+    let mut walk = WalkBuilder::new(root);
+    walk.filter_entry(|entry| entry.file_name() != OsStr::new(".git"));
+    for entry in walk.build() {
+        let entry = entry.map_err(|error| {
+            Error::Environment(format!("failed to walk `{}`: {error}", root.display()))
+        })?;
+        let name = entry.file_name();
+        if name != OsStr::new("Cargo.toml") && name != OsStr::new("package.json") {
+            continue;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(root).map_err(|_| {
+            Error::Environment(format!("failed to resolve `{}`", entry.path().display()))
+        })?;
+        manifests.push(relative.to_path_buf());
+    }
+    manifests.sort();
+
+    let mut cargo_workspaces = HashSet::new();
+    let mut npm_workspaces = HashSet::new();
+    let mut parsed = Vec::new();
+    for manifest in manifests {
+        scan_manifest(
+            root,
+            &manifest,
+            &mut parsed,
+            &mut cargo_workspaces,
+            &mut npm_workspaces,
+        )?;
+    }
+
+    let mut notes = Vec::new();
+    let candidates = group(&parsed, &mut notes);
+    Ok(Scan {
+        manifests: parsed,
+        candidates,
+        notes,
+        cargo_workspaces,
+        npm_workspaces,
+    })
+}
+
+fn scan_manifest(
+    root: &Path,
+    manifest: &Path,
+    parsed: &mut Vec<Manifest>,
+    cargo_workspaces: &mut HashSet<PathBuf>,
+    npm_workspaces: &mut HashSet<PathBuf>,
+) -> Result<(), Error> {
+    let text = fs::read_to_string(root.join(manifest)).map_err(|source| {
+        Error::Environment(format!("failed to read `{}`: {source}", manifest.display()))
+    })?;
+    let directory = manifest
+        .parent()
+        .map_or_else(PathBuf::new, Path::to_path_buf);
+    if manifest.file_name() == Some(OsStr::new("package.json")) {
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            Error::Repository(format!(
+                "`{}` is not valid JSON: {error}",
+                manifest.display()
+            ))
+        })?;
+        let Some(table) = value.as_object() else {
+            return Ok(());
+        };
+        let workspace_root = table.contains_key("workspaces");
+        if workspace_root {
+            npm_workspaces.insert(directory.clone());
+        }
+        parsed.push(Manifest {
+            kind: Kind::Npm,
+            path: manifest.to_path_buf(),
+            directory,
+            name: table
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            version: table
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            inherited: false,
+            workspace_root,
+        });
+        return Ok(());
+    }
+
+    let table: toml::Table = toml::from_str(&text).map_err(|error| {
+        Error::Repository(format!(
+            "`{}` is not valid TOML: {error}",
+            manifest.display()
+        ))
+    })?;
+    if table.get("workspace").is_some_and(toml::Value::is_table) {
+        cargo_workspaces.insert(directory.clone());
+    }
+    let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    let (version, inherited) = match package.get("version") {
+        Some(toml::Value::String(version)) => (Some(version.clone()), false),
+        Some(toml::Value::Table(version))
+            if version.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        {
+            (None, true)
+        }
+        _ => (None, false),
+    };
+    parsed.push(Manifest {
+        kind: Kind::Cargo,
+        path: manifest.to_path_buf(),
+        directory,
+        name: package
+            .get("name")
+            .and_then(toml::Value::as_str)
+            .map(str::to_owned),
+        version,
+        inherited,
+        workspace_root: false,
+    });
+    Ok(())
+}
+
+fn group(manifests: &[Manifest], notes: &mut Vec<String>) -> Vec<Candidate> {
+    let mut directories: BTreeMap<PathBuf, Vec<Manifest>> = BTreeMap::new();
+    for manifest in manifests {
+        directories
+            .entry(manifest.directory.clone())
+            .or_default()
+            .push(manifest.clone());
+    }
+
+    let mut candidates = Vec::new();
+    for (directory, group) in directories {
+        let cargo = group.iter().find(|manifest| manifest.kind == Kind::Cargo);
+        let npm = group.iter().find(|manifest| manifest.kind == Kind::Npm);
+        let name_source = cargo
+            .filter(|manifest| manifest.name.is_some())
+            .or_else(|| npm.filter(|manifest| manifest.name.is_some()));
+        let cargo_version = cargo.and_then(|manifest| manifest.version.clone());
+        let npm_version = npm.and_then(|manifest| manifest.version.clone());
+        let has_version = cargo_version.is_some() || npm_version.is_some();
+        if name_source.is_none() || !has_version {
+            for manifest in &group {
+                push_skip_note(manifest, notes);
+            }
+            continue;
+        }
+        let Some(name) = name_source.and_then(|manifest| manifest.name.clone()) else {
+            continue;
+        };
+        let name_manifest = name_source.map_or_else(PathBuf::new, |manifest| manifest.path.clone());
+        candidates.push(Candidate {
+            name,
+            name_manifest,
+            directory,
+            cargo: cargo.map(|manifest| manifest.path.clone()),
+            npm: npm.map(|manifest| manifest.path.clone()),
+            cargo_version,
+            npm_version,
+        });
+    }
+    candidates
+}
+
+fn push_skip_note(manifest: &Manifest, notes: &mut Vec<String>) {
+    let path = posix_path(&manifest.path);
+    match manifest.kind {
+        Kind::Cargo => {
+            if manifest.name.is_none() {
+                notes.push(format!("skipped {path}: no package.name"));
+            } else if manifest.inherited {
+                notes.push(format!(
+                    "skipped {path}: version is inherited from the workspace; declare an explicit version"
+                ));
+            } else if manifest.version.is_none() {
+                notes.push(format!("skipped {path}: no package.version"));
+            }
+        }
+        Kind::Npm => {
+            if manifest.workspace_root && manifest.version.is_none() {
+                return;
+            }
+            if manifest.name.is_none() {
+                notes.push(format!("skipped {path}: no name"));
+            } else if manifest.version.is_none() {
+                notes.push(format!("skipped {path}: no version"));
+            }
+        }
+    }
+}
+
+fn print_detected(candidates: &[Candidate]) {
+    if candidates.is_empty() {
+        return;
+    }
+    eprintln!("Detected manifests:");
+    for candidate in candidates {
+        if let Some(cargo) = &candidate.cargo {
+            eprintln!("  {:<6} {}", Kind::Cargo.label(), posix_path(cargo));
+        }
+        if let Some(npm) = &candidate.npm {
+            eprintln!("  {:<6} {}", Kind::Npm.label(), posix_path(npm));
+        }
+    }
+    eprintln!();
+}
+
+fn detected_kinds(candidates: &[Candidate]) -> Vec<Kind> {
+    ECOSYSTEMS
+        .into_iter()
+        .filter(|kind| {
+            candidates
+                .iter()
+                .any(|candidate| candidate.has_manifest(*kind))
+        })
+        .collect()
+}
+
+fn prompt(detected: &[Kind]) -> Result<Option<Vec<Kind>>, Error> {
+    let label = if detected.is_empty() {
+        "none".to_owned()
+    } else {
+        ecosystems()
+            .filter(|(_, kind)| detected.contains(kind))
+            .map(|(number, _)| number.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    eprintln!("Ecosystems [{label}]:");
+    for (number, kind) in ecosystems() {
+        if detected.contains(&kind) {
+            eprintln!("  {number}. {:<6} (detected)", kind.label());
+        } else {
+            eprintln!("  {number}. {}", kind.label());
+        }
+    }
+    eprint!("> ");
+    io::stderr()
+        .flush()
+        .map_err(|source| Error::Environment(format!("failed to write the prompt: {source}")))?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|source| Error::Environment(format!("failed to read the selection: {source}")))?;
+    parse_selection(&line, detected)
+}
+
+fn parse_selection(input: &str, detected: &[Kind]) -> Result<Option<Vec<Kind>>, Error> {
+    let input = input.trim();
+    if input == "q" {
+        return Ok(None);
+    }
+    if input.is_empty() {
+        return Ok(if detected.is_empty() {
+            None
+        } else {
+            Some(detected.to_vec())
+        });
+    }
+    let mut requested = Vec::new();
+    for part in input.split(',') {
+        let number = part
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| invalid_selection(input))?;
+        requested.push(Kind::from_number(number).ok_or_else(|| invalid_selection(input))?);
+    }
+    Ok(Some(
+        ECOSYSTEMS
+            .into_iter()
+            .filter(|kind| requested.contains(kind))
+            .collect(),
+    ))
+}
+
+fn invalid_selection(input: &str) -> Error {
+    Error::Config(format!(
+        "invalid selection `{input}`; expected comma-separated numbers or `q`"
+    ))
+}
+
+fn valid_name(name: &str) -> bool {
+    let mut characters = name.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && characters.all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || matches!(character, '.' | '_' | '-')
+        })
+}
+
+fn validate(candidates: &[Candidate], target: &str) -> Result<(), Error> {
+    for candidate in candidates {
+        if !valid_name(&candidate.name) {
+            return Err(grouping_error(
+                target,
+                &format!(
+                    "package name `{}` from `{}` must match `^[a-z0-9][a-z0-9._-]*$`; rename it or configure manually",
+                    candidate.name,
+                    posix_path(&candidate.name_manifest)
+                ),
+            ));
+        }
+        if let (Some(cargo), Some(npm)) = (&candidate.cargo_version, &candidate.npm_version)
+            && cargo != npm
+        {
+            let cargo_manifest = candidate.cargo.as_deref().unwrap_or_else(|| Path::new(""));
+            let npm_manifest = candidate.npm.as_deref().unwrap_or_else(|| Path::new(""));
+            return Err(grouping_error(
+                target,
+                &format!(
+                    "`{}` and `{}` declare different versions ({cargo} and {npm}); align them or configure manually",
+                    posix_path(cargo_manifest),
+                    posix_path(npm_manifest)
+                ),
+            ));
+        }
+    }
+    for (index, candidate) in candidates.iter().enumerate() {
+        if let Some(previous) = candidates
+            .iter()
+            .take(index)
+            .find(|other| other.name == candidate.name)
+        {
+            return Err(grouping_error(
+                target,
+                &format!(
+                    "package name `{}` is declared by both `{}` and `{}`; rename one or configure manually",
+                    candidate.name,
+                    posix_path(&previous.name_manifest),
+                    posix_path(&candidate.name_manifest)
+                ),
+            ));
+        }
+    }
+    for child in candidates {
+        for ancestor in child.directory.ancestors().skip(1) {
+            let Some(parent) = candidates.iter().find(|other| other.directory == ancestor) else {
+                continue;
+            };
+            let root = if parent.directory.as_os_str().is_empty() {
+                " (the repository root)"
+            } else {
+                ""
+            };
+            return Err(grouping_error(
+                target,
+                &format!(
+                    "`{}` is nested inside `{}`{root}; the config forbids nested package paths",
+                    posix_path(child.primary_manifest()),
+                    posix_path(parent.primary_manifest())
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn grouping_error(target: &str, message: &str) -> Error {
+    Error::Repository(format!("cannot write {target}: {message}"))
+}
+
+fn workspace_lockfile(
+    directory: &Path,
+    root: &Path,
+    workspaces: &HashSet<PathBuf>,
+    name: &str,
+) -> Option<(String, bool)> {
+    let workspace = directory
+        .ancestors()
+        .find(|ancestor| workspaces.contains(*ancestor))
+        .unwrap_or(directory);
+    let path = workspace.join(name);
+    if !root.join(&path).is_file() {
+        return None;
+    }
+    Some((posix_path(&path), workspace == directory))
+}
+
+fn cargo_lockfile(
+    candidate: &Candidate,
+    root: &Path,
+    workspaces: &HashSet<PathBuf>,
+) -> Option<String> {
+    candidate.cargo_version.as_ref()?;
+    workspace_lockfile(&candidate.directory, root, workspaces, "Cargo.lock").map(|(path, _)| path)
+}
+
+fn npm_lockfile(
+    candidate: &Candidate,
+    root: &Path,
+    workspaces: &HashSet<PathBuf>,
+) -> Option<(String, bool)> {
+    candidate.npm_version.as_ref()?;
+    workspace_lockfile(&candidate.directory, root, workspaces, "package-lock.json")
+}
+
+fn template(
+    sections: &[Section],
+    candidates: &[Candidate],
+    root: &Path,
+    cargo_workspaces: &HashSet<PathBuf>,
+    npm_workspaces: &HashSet<PathBuf>,
+) -> String {
+    let mut text = String::new();
+    text.push_str("# conventions.toml, generated by `fsversion --init`.\n");
+    text.push_str("# Unknown sections and keys are errors.\n");
+    if sections.contains(&Section::Commit) {
+        text.push_str("\n[commit]\ntypes = ");
+        push_array(&mut text, &crate::config::DEFAULT_TYPES);
+        text.push_str("scopes = []\n");
+        text.push_str("header-length = 100\n");
+        text.push_str("body-line-length = 100\n");
+        text.push_str("footer-line-length = 100\n");
+        text.push_str("allow-empty-scope = false\n");
+        text.push_str("ignore-merge-commits = true\n");
+        text.push_str("ignore-fixup-squash = true\n");
+    }
+    if sections.contains(&Section::Changelog) {
+        for (title, types) in [
+            ("Added", &["feat"][..]),
+            ("Changed", &["perf", "refactor"][..]),
+            ("Deprecated", &[][..]),
+            ("Removed", &[][..]),
+            ("Fixed", &["fix"][..]),
+            ("Security", &[][..]),
+        ] {
+            push_section(&mut text, title, types);
+        }
+    }
+    if sections.contains(&Section::Version) {
+        text.push_str("\n[version]\ntag-template = ");
+        let tag_template = if candidates.len() > 1 {
+            "{package}-v{version}"
+        } else {
+            "v{version}"
+        };
+        text.push_str(&toml_string(tag_template));
+        text.push('\n');
+        text.push_str("first-version = \"0.1.0\"\n");
+        text.push_str("breaking-pre-1 = \"minor\"\n");
+        text.push_str("write-version = true\n");
+        text.push_str("tag = true\n");
+        text.push_str("commit = true\n");
+        for candidate in candidates {
+            text.push_str("\n[[version.packages]]\nname = ");
+            text.push_str(&toml_string(&candidate.name));
+            text.push_str("\npath = ");
+            text.push_str(&toml_string(&posix_path(&candidate.directory)));
+            text.push('\n');
+            if let Some(cargo) = &candidate.cargo
+                && candidate.cargo_version.is_some()
+            {
+                push_target(&mut text, cargo, "toml", "package.version");
+            }
+            if let Some(npm) = &candidate.npm
+                && candidate.npm_version.is_some()
+            {
+                push_target(&mut text, npm, "json", "version");
+            }
+            if let Some(lockfile) = cargo_lockfile(candidate, root, cargo_workspaces) {
+                text.push_str("\n[[version.packages.lockfiles]]\npath = ");
+                text.push_str(&toml_string(&lockfile));
+                text.push_str(
+                    "\nformat = \"toml\"\nkey = \"package.*.version\"\nwhere = { name = \"{package}\" }\nabsent = [\"source\"]\n",
+                );
+            }
+            if let Some((lockfile, is_lockfile_root)) =
+                npm_lockfile(candidate, root, npm_workspaces)
+            {
+                if is_lockfile_root {
+                    push_npm_lockfile(&mut text, &lockfile, "version");
+                }
+                push_npm_lockfile(&mut text, &lockfile, "packages[\"{path}\"].version");
+            }
+            if let Some(cargo) = &candidate.cargo {
+                push_cargo_dependents(&mut text, cargo);
+            } else if let Some(npm) = &candidate.npm {
+                push_npm_dependents(&mut text, npm);
+            }
+        }
+    }
+    let mut text = text.trim_end().to_owned();
+    text.push('\n');
+    text
+}
+
+fn push_target(text: &mut String, path: &Path, format: &str, key: &str) {
+    text.push_str("\n[[version.packages.files]]\npath = ");
+    text.push_str(&toml_string(&posix_path(path)));
+    text.push_str("\nformat = \"");
+    text.push_str(format);
+    text.push_str("\"\nkey = ");
+    text.push_str(&toml_string(key));
+    text.push('\n');
+}
+
+fn push_npm_lockfile(text: &mut String, lockfile: &str, key: &str) {
+    text.push_str("\n[[version.packages.lockfiles]]\npath = ");
+    text.push_str(&toml_string(lockfile));
+    text.push_str("\nformat = \"json\"\nkey = ");
+    text.push_str(&toml_string(key));
+    text.push('\n');
+}
+
+fn push_cargo_dependents(text: &mut String, manifest: &Path) {
+    text.push_str("\n[version.packages.dependents]\nmanifest = ");
+    text.push_str(&toml_string(&posix_path(manifest)));
+    text.push_str("\nname-key = \"package.name\"\ntables = ");
+    push_array(text, &CARGO_DEPENDENCY_TABLES);
+    text.push_str("requirement = \"cargo\"\n");
+    text.push_str("rename-key = \"package\"\n");
+    text.push_str("workspace = { table = \"workspace.dependencies\", marker = \"workspace\" }\n");
+}
+
+fn push_npm_dependents(text: &mut String, manifest: &Path) {
+    text.push_str("\n[version.packages.dependents]\nmanifest = ");
+    text.push_str(&toml_string(&posix_path(manifest)));
+    text.push_str("\nname-key = \"name\"\ntables = [");
+    for (index, table) in NPM_DEPENDENCY_TABLES.iter().enumerate() {
+        if index != 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&toml_string(table));
+    }
+    text.push_str("]\nrequirement = \"npm\"\n");
+}
+
+fn push_array(text: &mut String, values: &[&str]) {
+    text.push_str("[\n");
+    for value in values {
+        text.push_str("  ");
+        text.push_str(&toml_string(value));
+        text.push_str(",\n");
+    }
+    text.push_str("]\n");
+}
+
+fn push_section(text: &mut String, title: &str, types: &[&str]) {
+    text.push_str("\n[[changelog.sections]]\ntitle = ");
+    text.push_str(&toml_string(title));
+    text.push_str("\ntypes = [");
+    for (index, kind) in types.iter().enumerate() {
+        if index != 0 {
+            text.push_str(", ");
+        }
+        text.push_str(&toml_string(kind));
+    }
+    text.push_str("]\n");
+}
+
+fn toml_string(value: &str) -> String {
+    toml_edit::Value::from(value).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_package_list_still_writes_a_parsable_config() {
+        let text = template(
+            &[Section::Commit, Section::Changelog, Section::Version],
+            &[],
+            Path::new(""),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        let config = crate::Config::from_toml(&text).unwrap();
+        assert_eq!(config.version.tag_template, "v{version}");
+        assert_eq!(config.version.packages.len(), 0);
+    }
+
+    #[test]
+    fn an_empty_selection_accepts_the_detected_set() {
+        assert_eq!(
+            parse_selection("\n", &[Kind::Cargo, Kind::Npm])
+                .ok()
+                .flatten(),
+            Some(vec![Kind::Cargo, Kind::Npm])
+        );
+    }
+
+    #[test]
+    fn a_comma_separated_selection_narrows_the_set() {
+        assert_eq!(
+            parse_selection("2\n", &[Kind::Cargo, Kind::Npm])
+                .ok()
+                .flatten(),
+            Some(vec![Kind::Npm])
+        );
+        assert_eq!(
+            parse_selection("2, 1", &[]).ok().flatten(),
+            Some(vec![Kind::Cargo, Kind::Npm])
+        );
+    }
+
+    #[test]
+    fn q_and_an_empty_selection_with_nothing_detected_abort() {
+        assert!(parse_selection("q\n", &[Kind::Cargo]).unwrap().is_none());
+        assert!(parse_selection("", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn an_unknown_selection_is_an_error() {
+        let error = parse_selection("3", &[Kind::Cargo]).unwrap_err();
+        assert_eq!(error.code(), 2);
+        assert_eq!(
+            error.to_string(),
+            "invalid selection `3`; expected comma-separated numbers or `q`"
+        );
+    }
+}

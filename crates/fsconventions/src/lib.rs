@@ -4,6 +4,7 @@ pub mod bump;
 pub mod commit;
 pub mod config;
 pub mod diagnostic;
+pub mod init;
 pub mod tag;
 
 pub use bump::{
