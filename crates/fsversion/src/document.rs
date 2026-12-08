@@ -281,8 +281,7 @@ pub fn rewrite_lockfile(
 pub fn load(text: &str, format: TargetFormat) -> Result<Value, Error> {
     match format {
         TargetFormat::Toml => {
-            let value: toml::Value = text
-                .parse()
+            let value: toml::Value = toml::from_str(text)
                 .map_err(|error: toml::de::Error| Error::Toml(error.to_string()))?;
             serde_json::to_value(value).map_err(|error| Error::Convert(error.to_string()))
         }

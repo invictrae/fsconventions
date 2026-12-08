@@ -9,22 +9,22 @@ members = [
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.95"
 license = "Apache-2.0"
 repository = "https://github.com/invictrae/fsconventions"
 
 [workspace.dependencies]
 fschangelog = { path = "crates/fschangelog", version = "0.1.0" }
 fsconventions = { path = "crates/fsconventions", version = "0.1.0" }
-gix = { version = "0.90.0", default-features = false, features = ["revision", "sha1"] }
+gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1"] }
 ignore = "0.4.33"
 regex = "1.13.1"
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 thiserror = "2.0.21"
-toml = "0.8.23"
-toml_edit = "0.22.27"
+toml = "1.2.3"
+toml_edit = "0.25.21"
 tempfile = "3.27.0"
 
 [workspace.lints.clippy]

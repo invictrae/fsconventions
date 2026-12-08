@@ -13,7 +13,7 @@ The command line tools built on it are [fscommit](https://crates.io/crates/fscom
 fsconventions = "0.1"
 ```
 
-Requires Rust 1.88 or newer.
+Requires Rust 1.95 or newer.
 
 ## License
 

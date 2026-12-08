@@ -786,8 +786,17 @@ fn refresh_index(writer: &gix::Repository, tree: gix::ObjectId) -> Result<(), Er
         .index_from_tree(&tree)
         .map_err(|error| git_error(&error))?;
     index.remove_tree();
+    // A bare core.sharedRepository reads as absent through the snapshot and stays umask.
+    let shared = gix::config::tree::Core::SHARED_REPOSITORY
+        .try_into_shared_repository(Some(
+            writer
+                .config_snapshot()
+                .string("core.sharedRepository")
+                .unwrap_or_else(|| "umask".into()),
+        ))
+        .map_err(|error| git_error(&error))?;
     index
-        .write(gix::index::write::Options::default())
+        .write(gix::index::write::Options::default(), shared)
         .map_err(|error| git_error(&error))?;
     Ok(())
 }

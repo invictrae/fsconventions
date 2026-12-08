@@ -121,7 +121,9 @@ impl Fixture {
             .ok_or("missing index entry")?;
         entry.id = blob;
         index.remove_tree();
-        index.write(gix::index::write::Options::default())?;
+        let umask =
+            gix::config::tree::Core::SHARED_REPOSITORY.try_into_shared_repository(Some("umask"))?;
+        index.write(gix::index::write::Options::default(), umask)?;
         Ok(())
     }
 
