@@ -179,10 +179,7 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
         )));
     }
 
-    let mut packages = Vec::new();
-    let mut cargo_workspaces = HashSet::new();
-    let mut npm_workspaces = HashSet::new();
-    if sections.contains(&Section::Version) {
+    let (packages, cargo_workspaces, npm_workspaces) = if sections.contains(&Section::Version) {
         let scan = scan(&target.root)?;
         print_detected(&scan.candidates);
         let interactive = io::stdin().is_terminal();
@@ -222,7 +219,7 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
             .cloned()
             .collect();
         let mut filtered_notes = Vec::new();
-        packages = group(&selected, &mut filtered_notes);
+        let packages = group(&selected, &mut filtered_notes);
         for note in &filtered_notes {
             if !scan.notes.contains(note) {
                 eprintln!("{note}");
@@ -230,9 +227,10 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
         }
 
         validate(&packages, &target.label)?;
-        cargo_workspaces = scan.cargo_workspaces;
-        npm_workspaces = scan.npm_workspaces;
-    }
+        (packages, scan.cargo_workspaces, scan.npm_workspaces)
+    } else {
+        (Vec::new(), HashSet::new(), HashSet::new())
+    };
 
     let text = template(
         &sections,
