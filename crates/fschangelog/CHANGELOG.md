@@ -1,3 +1,14 @@
+## [0.2.0](https://github.com/invictrae/fsconventions/compare/fschangelog-v0.1.1...fschangelog-v0.2.0) - 2026-12-09
+
+### Added
+
+- **init:** add init to fschangelog ([`cb87527`](https://github.com/invictrae/fsconventions/commit/cb875277643ca489dd1bb536c12222e560483d2f))
+
+### Changed
+
+- replace the quiet flag with diagnostics levels ([`81b4bf9`](https://github.com/invictrae/fsconventions/commit/81b4bf9352d86016615e3eac7ad5a9cbcfa0aa79))
+- **fschangelog:** fall back to the shared changelog sections ([`8edd64f`](https://github.com/invictrae/fsconventions/commit/8edd64f8272124daa67f36b91eaf399b42ce5b16))
+
 ## [0.1.1](https://github.com/invictrae/fsconventions/compare/fschangelog-v0.1.0...fschangelog-v0.1.1) - 2026-12-04
 
 ### Fixed

@@ -1,6 +1,6 @@
 [package]
 name = "fschangelog"
-version = "0.1.1"
+version = "0.2.0"
 description = "Render changelog sections from git history."
 readme = "README.md"
 keywords = ["changelog", "conventional-commits", "git", "release", "markdown"]
