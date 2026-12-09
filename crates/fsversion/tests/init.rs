@@ -714,9 +714,14 @@ fn an_invalid_existing_config_exits_two_and_force_does_not_bypass_it() {
         ("[commit]\nheader-length = 0\n", "commit.header-length"),
     ] {
         overwrite(&fixture, text);
-        for args in [&["--init"][..], &["--init", "--force"][..]] {
+        for args in [
+            &["--init"][..],
+            &["--init", "--force"][..],
+            &["--init", "--dry-run"][..],
+        ] {
             let output = run(fixture.path(), args).unwrap();
             assert_eq!(output.status.code(), Some(2), "{text}: {}", stderr(&output));
+            assert!(stdout(&output).is_empty(), "{text}");
             let diagnostics = stderr(&output);
             assert!(
                 diagnostics.contains("conventions.toml"),
