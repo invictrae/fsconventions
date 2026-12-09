@@ -3,19 +3,9 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use fsconventions::ChangelogConfig;
+use fsconventions::{ChangelogConfig, DEFAULT_SECTIONS};
 
 use crate::history::Commit;
-
-/// The default Keep a Changelog sections and the commit types each collects.
-const DEFAULT_SECTIONS: [(&str, &[&str]); 6] = [
-    ("Added", &["feat"]),
-    ("Changed", &["perf", "refactor"]),
-    ("Deprecated", &[]),
-    ("Removed", &[]),
-    ("Fixed", &["fix"]),
-    ("Security", &[]),
-];
 
 /// One rendered bullet.
 #[derive(Debug, Clone, PartialEq, Eq)]
