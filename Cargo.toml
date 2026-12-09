@@ -14,7 +14,7 @@ license = "Apache-2.0"
 repository = "https://github.com/invictrae/fsconventions"
 
 [workspace.dependencies]
-fschangelog = { path = "crates/fschangelog", version = "0.1.0" }
+fschangelog = { path = "crates/fschangelog", version = "0.2.0" }
 fsconventions = { path = "crates/fsconventions", version = "0.2.0" }
 gix = { version = "0.91.0", default-features = false, features = ["revision", "sha1"] }
 ignore = "0.4.33"
