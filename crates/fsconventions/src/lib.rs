@@ -13,9 +13,10 @@ pub use bump::{
 };
 pub use commit::{CommitMessage, HeaderError, HeaderErrorKind, parse};
 pub use config::{
-    BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, Dependents, Key,
-    KeySegment, LoadedConfig, LockfileRule, Package, Requirement, ResolvedPackage, Target,
-    TargetFormat, TypeBump, VersionConfig, Workspace, discover_config, load, worktree_root,
+    BreakingPre1, ChangelogConfig, ChangelogSection, CommitConfig, Config, DEFAULT_SECTIONS,
+    DEFAULT_TYPES, Dependents, Key, KeySegment, LoadedConfig, LockfileRule, Package, Requirement,
+    ResolvedPackage, Target, TargetFormat, TypeBump, VersionConfig, Workspace, discover_config,
+    load, worktree_root,
 };
 pub use diagnostic::Diagnostic;
 pub use tag::{TagMatch, TagTemplate, TaggedVersion};
