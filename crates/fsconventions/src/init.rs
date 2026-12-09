@@ -94,7 +94,7 @@ struct Target {
     root: PathBuf,
 }
 
-struct Existing {
+struct ExistingConfig {
     text: String,
     table: toml::Table,
     config: crate::Config,
@@ -276,10 +276,24 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn read_existing(target: &Target) -> Result<Option<Existing>, Error> {
+fn read_existing(target: &Target) -> Result<Option<ExistingConfig>, Error> {
     let text = match fs::read_to_string(&target.path) {
         Ok(text) => text,
-        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&target.path).is_ok() {
+                return Err(Error::Environment(format!(
+                    "failed to read `{}`: it is a link whose target does not exist",
+                    target.path.display()
+                )));
+            }
+            return Ok(None);
+        }
+        Err(source) if source.kind() == io::ErrorKind::InvalidData => {
+            return Err(Error::Config(format!(
+                "{}: the file is not valid UTF-8",
+                target.label
+            )));
+        }
         Err(source) => {
             return Err(Error::Environment(format!(
                 "failed to read `{}`: {source}",
@@ -291,7 +305,7 @@ fn read_existing(target: &Target) -> Result<Option<Existing>, Error> {
         .map_err(|error| Error::Config(format!("{}: {error}", target.label)))?;
     let config = crate::Config::from_toml(&text)
         .map_err(|error| Error::Config(format!("{}: {error}", target.label)))?;
-    Ok(Some(Existing {
+    Ok(Some(ExistingConfig {
         text,
         table,
         config,
@@ -300,7 +314,7 @@ fn read_existing(target: &Target) -> Result<Option<Existing>, Error> {
 
 fn differences(
     sections: &[Section],
-    existing: &Existing,
+    existing: &ExistingConfig,
     generated: &str,
 ) -> Result<Vec<String>, Error> {
     let generated = crate::Config::from_toml(generated)
