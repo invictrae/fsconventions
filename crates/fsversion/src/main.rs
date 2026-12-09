@@ -19,8 +19,9 @@ Options:
       --dry-run            Run every check and write nothing
       --json               Print one JSON object instead of the plan line
       --config <PATH>      Load this config instead of walking up from the cwd
-      --init               Write a conventions.toml from detected packages
-      --force              Overwrite an existing config (with --init)
+      --init               Write or merge a conventions.toml (profile: commit, changelog, version)
+      --with <SECTIONS>    Add sections; comma-separated, repeatable, or all
+      --force              Replace differing sections (with --init)
   -q, --quiet              Suppress non-error diagnostics
   -v, --verbose            Print every commit's disposition
       --color <WHEN>       auto, always, or never
@@ -49,6 +50,7 @@ struct Options {
     config: Option<PathBuf>,
     diagnostics: Diagnostics,
     init: bool,
+    with: Vec<fsconventions::init::Section>,
     force: bool,
 }
 
@@ -180,14 +182,12 @@ fn run() -> Result<u8, CliError> {
 }
 
 fn run_init(cwd: &std::path::Path, options: &Options) -> Result<u8, CliError> {
+    let mut sections = fsconventions::init::Section::ALL.to_vec();
+    sections.extend(&options.with);
     fsconventions::init::run(&fsconventions::init::Options {
         cwd,
         config: options.config.as_deref(),
-        sections: vec![
-            fsconventions::init::Section::Commit,
-            fsconventions::init::Section::Changelog,
-            fsconventions::init::Section::Version,
-        ],
+        sections,
         force: options.force,
         dry_run: options.dry_run,
     })
@@ -279,6 +279,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
         config: None,
         diagnostics: Diagnostics::Normal,
         init: false,
+        with: Vec::new(),
         force: false,
     };
     while let Some(arg) = args.next() {
@@ -309,12 +310,20 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
             "--dry-run" => options.dry_run = true,
             "--json" => options.format = Format::Json,
             "--init" => options.init = true,
+            "--with" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--with requires a value"))?;
+                options.with.extend(parse_with(&value)?);
+            }
             "--force" => options.force = true,
             "-q" | "--quiet" => options.diagnostics = Diagnostics::Quiet,
             "-v" | "--verbose" => options.diagnostics = Diagnostics::Verbose,
             _ => {
                 if let Some(value) = arg.strip_prefix("--package=") {
                     options.package = Some(value.to_owned());
+                } else if let Some(value) = arg.strip_prefix("--with=") {
+                    options.with.extend(parse_with(value)?);
                 } else if let Some(value) = arg.strip_prefix("--config=") {
                     options.config = Some(PathBuf::from(value));
                 } else if let Some(value) = arg.strip_prefix("--color=") {
@@ -337,6 +346,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
         if options.force {
             return Err(invocation_error("--force requires --init"));
         }
+        if !options.with.is_empty() {
+            return Err(invocation_error("--with requires --init"));
+        }
         if options.wants(fsversion::Step::Tag) && !options.wants(fsversion::Step::Commit) {
             return Err(invocation_error("--tag requires --commit"));
         }
@@ -358,6 +370,10 @@ fn init_conflict(options: &Options) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+fn parse_with(value: &str) -> Result<Vec<fsconventions::init::Section>, CliError> {
+    fsconventions::init::parse_sections(value).map_err(|error| invocation_error(error.to_string()))
 }
 
 fn check_color(value: &str) -> Result<(), CliError> {

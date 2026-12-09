@@ -422,6 +422,88 @@ fn release_flags_are_rejected() {
 }
 
 #[test]
+fn with_accepts_repeated_comma_separated_and_equals_forms() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    for args in [
+        &["--init", "--with", "commit", "--with", "version"][..],
+        &["--init", "--with", "commit,version"][..],
+        &["--init", "--with=commit,version"][..],
+        &["--init", "--with", "all"][..],
+        &["--init", "--with=all,commit"][..],
+    ] {
+        let target = fixture.path().join("conventions.toml");
+        fs::remove_file(&target).ok();
+        let output = run(fixture.path(), args).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        let text = fs::read_to_string(&target).unwrap();
+        assert!(text.contains("[commit]\n"), "{args:?}: {text}");
+        assert!(text.contains("[[changelog.sections]]"), "{args:?}: {text}");
+        assert!(text.contains("[version]\n"), "{args:?}: {text}");
+    }
+}
+
+#[test]
+fn with_errors_exit_two_with_the_specified_messages() {
+    const EXPECTS: &str = "--with expects a section name: commit, changelog, version, or all";
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    for (args, message) in [
+        (&["--init", "--with"][..], "--with requires a value"),
+        (&["--init", "--with", ""][..], EXPECTS),
+        (&["--init", "--with="][..], EXPECTS),
+        (&["--init", "--with", "commit,"][..], EXPECTS),
+        (
+            &["--init", "--with", "foo"][..],
+            "unknown section `foo`; expected commit, changelog, version, or all",
+        ),
+        (
+            &["--init", "--with", "Commit"][..],
+            "unknown section `Commit`; expected commit, changelog, version, or all",
+        ),
+        (&["--with", "commit"][..], "--with requires --init"),
+    ] {
+        let output = run(fixture.path(), args).unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(stdout(&output).is_empty(), "{args:?}: {}", stdout(&output));
+        assert!(
+            stderr(&output).contains(message),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            !fixture.path().join("conventions.toml").exists(),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn help_names_the_profile_grammar_and_section_level_force() {
+    let fixture = common::Fixture::init().unwrap();
+    let output = run(fixture.path(), &["--help"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    for line in [
+        "Write or merge a conventions.toml (profile: commit, changelog, version)",
+        "Add sections; comma-separated, repeatable, or all",
+        "Replace differing sections (with --init)",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+}
+
+#[test]
 fn nothing_detected_writes_nothing() {
     let fixture = common::Fixture::init().unwrap();
 
@@ -489,6 +571,18 @@ fn generate(fixture: &common::Fixture) -> Result<String, Box<dyn Error>> {
 fn overwrite(fixture: &common::Fixture, text: &str) -> Result<(), Box<dyn Error>> {
     fs::write(fixture.path().join("conventions.toml"), text)?;
     Ok(())
+}
+
+fn commit_only(config: &str) -> String {
+    let Some(start) = config.find("[commit]") else {
+        return String::new();
+    };
+    let Some(end) = config.find("\n\n[[changelog.sections]]") else {
+        return String::new();
+    };
+    let mut text = config.get(start..end).unwrap_or_default().to_owned();
+    text.push('\n');
+    text
 }
 
 #[test]
@@ -837,22 +931,185 @@ fn a_differing_existing_config_is_refused_and_names_every_section() {
 }
 
 #[test]
-fn an_absent_selected_section_is_a_difference() {
+fn adding_absent_sections_keeps_the_header_and_comment_and_separates_with_one_blank_line() {
     let fixture = common::Fixture::init().unwrap();
     write_root_package(&fixture).unwrap();
-    overwrite(&fixture, CUSTOM_CONFIG).unwrap();
+    let commit = commit_only(&generate(&fixture).unwrap());
+    let before = format!("# hand written header\n\n# API team: 72-column headers\n{commit}");
+    overwrite(&fixture, &before).unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(
+        after.starts_with(&format!(
+            "# hand written header\n\n# API team: 72-column headers\n{commit}"
+        )),
+        "{after}"
+    );
+    assert!(
+        after.contains(&format!("{commit}\n[[changelog.sections]]")),
+        "{after}"
+    );
+    assert!(after.contains("\n\n[version]\n"), "{after}");
+    assert!(!after.contains("\n\n\n"), "{after}");
+    assert!(!after.contains("# conventions.toml"), "{after}");
+    assert!(after.ends_with('\n') && !after.ends_with("\n\n"), "{after}");
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("conventions.toml is up to date"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains("wrote "), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(fixture.path().join("conventions.toml")).unwrap(),
+        after
+    );
+}
+
+#[test]
+fn a_comment_only_file_keeps_its_comment_and_gains_a_blank_line() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    overwrite(&fixture, "# hand written header\n").unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(
+        after.starts_with("# hand written header\n\n[commit]\n"),
+        "{after}"
+    );
+    assert!(!after.contains("\n\n\n"), "{after}");
+    assert!(after.ends_with('\n') && !after.ends_with("\n\n"), "{after}");
+}
+
+#[test]
+fn forcing_a_changelog_replacement_keeps_the_comment_above_the_section() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let first = generate(&fixture).unwrap();
+    let edited = first
+        .replace("types = [\"perf\", \"refactor\"]", "types = [\"perf\"]")
+        .replace(
+            "\n[[changelog.sections]]\ntitle = \"Added\"",
+            "\n# hand written changelog\n[[changelog.sections]]\ntitle = \"Added\"",
+        );
+    assert_ne!(edited, first);
+    overwrite(&fixture, &edited).unwrap();
 
     let output = run(fixture.path(), &["--init"]).unwrap();
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let diagnostics = stderr(&output);
     assert!(
-        diagnostics.contains("version: the section is missing"),
+        diagnostics.contains("changelog: the existing section differs"),
         "{diagnostics}"
     );
-    assert_eq!(
-        fs::read_to_string(fixture.path().join("conventions.toml")).unwrap(),
-        CUSTOM_CONFIG
+    assert!(!diagnostics.contains("commit:"), "{diagnostics}");
+    assert!(!diagnostics.contains("version:"), "{diagnostics}");
+
+    let version_start = edited.find("\n\n[version]\n").unwrap_or_default();
+    let suffix = edited.get(version_start..).unwrap_or_default();
+    let output = run(fixture.path(), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(after.starts_with("# conventions.toml"), "{after}");
+    assert!(after.contains("  \"build\",\n  \"chore\",\n"), "{after}");
+    assert!(
+        after.contains(
+            "\n# hand written changelog\n[[changelog.sections]]\ntitle = \"Added\"\ntypes = [\"feat\"]\n"
+        ),
+        "{after}"
     );
+    assert!(!after.contains("types = [\"perf\"]"), "{after}");
+    assert!(after.ends_with(suffix), "{after}");
+}
+
+#[test]
+fn forcing_a_differing_section_replaces_only_that_section() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let first = generate(&fixture).unwrap();
+    let edited = first
+        .replace(
+            "  \"build\",\n  \"chore\",\n",
+            "  \"chore\",\n  \"build\",\n",
+        )
+        .replace("[commit]\n", "# API team: 72-column headers\n[commit]\n");
+    assert_ne!(edited, first);
+    overwrite(&fixture, &edited).unwrap();
+    let suffix_start = edited
+        .find("\n\n[[changelog.sections]]")
+        .unwrap_or_default();
+    let suffix = edited.get(suffix_start..).unwrap_or_default();
+    let prefix = edited
+        .get(..edited.find("[commit]").unwrap_or_default())
+        .unwrap_or_default();
+
+    let output = run(fixture.path(), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(after.starts_with(prefix), "{after}");
+    assert!(after.contains("  \"build\",\n  \"chore\",\n"), "{after}");
+    assert!(!after.contains("  \"chore\",\n  \"build\",\n"), "{after}");
+    assert!(after.ends_with(suffix), "{after}");
+}
+
+#[test]
+fn merging_a_crlf_file_writes_lf_and_one_trailing_newline() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let commit = commit_only(&generate(&fixture).unwrap());
+    let before = format!("{}\r\n\r\n", commit.replace('\n', "\r\n"));
+    overwrite(&fixture, &before).unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(!after.contains('\r'), "{after}");
+    assert!(after.starts_with(&commit), "{after}");
+    assert!(after.contains("\n\n[[changelog.sections]]\n"), "{after}");
+    assert!(after.ends_with('\n') && !after.ends_with("\n\n"), "{after}");
+    assert!(!after.contains("\n\n\n"), "{after}");
+    assert!(!after.contains("# conventions.toml"), "{after}");
+}
+
+#[test]
+fn forcing_a_headerless_file_adds_no_header() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let commit = commit_only(&generate(&fixture).unwrap());
+    let edited = commit.replace(
+        "  \"build\",\n  \"chore\",\n",
+        "  \"chore\",\n  \"build\",\n",
+    );
+    overwrite(&fixture, &edited).unwrap();
+
+    let output = run(fixture.path(), &["--init", "--force"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(after.starts_with("[commit]\n"), "{after}");
+    assert!(!after.contains("# conventions.toml"), "{after}");
+}
+
+#[test]
+fn an_absent_selected_section_is_inserted_without_force() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let commit = commit_only(&generate(&fixture).unwrap());
+    overwrite(&fixture, &commit).unwrap();
+
+    let output = run(fixture.path(), &["--init"]).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("wrote conventions.toml"));
+    let after = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(after.starts_with(&commit), "{after}");
+    assert!(after.contains("[[changelog.sections]]"), "{after}");
+    assert!(after.contains("[version]\n"), "{after}");
 }
 
 #[test]
@@ -874,14 +1131,18 @@ fn a_matching_dry_run_prints_the_existing_bytes_unchanged() {
 }
 
 #[test]
-fn dry_run_previews_the_fresh_document_for_a_differing_config() {
+fn dry_run_previews_the_merged_document_for_a_differing_config() {
     let fixture = common::Fixture::init().unwrap();
     write_root_package(&fixture).unwrap();
     overwrite(&fixture, CUSTOM_CONFIG).unwrap();
 
     let output = run(fixture.path(), &["--init", "--dry-run"]).unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).starts_with("# conventions.toml"));
+    let text = stdout(&output);
+    assert!(text.starts_with("[commit]\n"), "{text}");
+    assert!(!text.contains("# conventions.toml"), "{text}");
+    assert!(text.contains("[[changelog.sections]]"), "{text}");
+    assert!(text.contains("[version]\n"), "{text}");
     assert!(!stderr(&output).contains("wrote "));
     assert_eq!(
         fs::read_to_string(fixture.path().join("conventions.toml")).unwrap(),
@@ -988,11 +1249,9 @@ fn a_config_found_above_the_working_directory_is_the_target() {
     let output = run(&fixture.path().join("sub"), &["--init", "--force"]).unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stderr(&output).contains("wrote conventions.toml"));
-    assert!(
-        fs::read_to_string(fixture.path().join("conventions.toml"))
-            .unwrap()
-            .starts_with("# conventions.toml")
-    );
+    let merged = fs::read_to_string(fixture.path().join("conventions.toml")).unwrap();
+    assert!(merged.starts_with("[commit]\n"), "{merged}");
+    assert!(merged.contains("[[changelog.sections]]"), "{merged}");
 }
 
 #[test]
@@ -1052,11 +1311,9 @@ fn outside_a_worktree_a_config_in_the_working_directory_is_the_target() {
     let output = run(directory.path(), &["--init", "--force"]).unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stderr(&output).contains("wrote conventions.toml"));
-    assert!(
-        fs::read_to_string(directory.path().join("conventions.toml"))
-            .unwrap()
-            .starts_with("# conventions.toml")
-    );
+    let merged = fs::read_to_string(directory.path().join("conventions.toml")).unwrap();
+    assert!(merged.starts_with("[commit]\n"), "{merged}");
+    assert!(merged.contains("[[changelog.sections]]"), "{merged}");
 }
 
 #[test]
@@ -1165,11 +1422,7 @@ fn force_replaces_a_symlink_whose_target_is_outside_the_worktree() {
             .file_type()
             .is_symlink()
     );
-    assert!(
-        fs::read_to_string(&link)
-            .unwrap()
-            .starts_with("# conventions.toml")
-    );
+    assert!(fs::read_to_string(&link).unwrap().starts_with("[commit]\n"));
     assert_eq!(fs::read_to_string(&outside_target).unwrap(), CUSTOM_CONFIG);
 }
 

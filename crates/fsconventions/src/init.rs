@@ -7,6 +7,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Component, Path, PathBuf};
 
 use ignore::WalkBuilder;
+use toml_edit::{DocumentMut, Item, Table};
 
 use crate::{discover_config, worktree_root};
 
@@ -22,6 +23,9 @@ pub enum Section {
 }
 
 impl Section {
+    /// Every section, in canonical order.
+    pub const ALL: [Self; 3] = [Self::Commit, Self::Changelog, Self::Version];
+
     const fn name(self) -> &'static str {
         match self {
             Self::Commit => "commit",
@@ -29,6 +33,48 @@ impl Section {
             Self::Version => "version",
         }
     }
+
+    /// Parses one `--with` section name; `all` is expanded by [`parse_sections`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Config`] for an empty or unknown name.
+    pub fn from_name(name: &str) -> Result<Self, Error> {
+        match name {
+            "commit" => Ok(Self::Commit),
+            "changelog" => Ok(Self::Changelog),
+            "version" => Ok(Self::Version),
+            "" => Err(Error::Config(format!(
+                "--with expects a section name: {SECTION_NAMES}"
+            ))),
+            _ => Err(Error::Config(format!(
+                "unknown section `{name}`; expected {SECTION_NAMES}"
+            ))),
+        }
+    }
+}
+
+const SECTION_NAMES: &str = "commit, changelog, version, or all";
+
+/// Parses a comma-separated `--with` value, expanding `all`.
+///
+/// The result keeps input order and may repeat; [`run`] deduplicates and sorts
+/// sections into canonical order.
+///
+/// # Errors
+///
+/// Returns [`Error::Config`] for an empty or unknown item.
+pub fn parse_sections(value: &str) -> Result<Vec<Section>, Error> {
+    let mut sections = Vec::new();
+    for item in value.split(',') {
+        let name = item.trim();
+        if name == "all" {
+            sections.extend_from_slice(&Section::ALL);
+        } else {
+            sections.push(Section::from_name(name)?);
+        }
+    }
+    Ok(sections)
 }
 
 /// Inputs for [`run`].
@@ -249,29 +295,40 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
         &cargo_workspaces,
         &npm_workspaces,
     );
-    if let Some(existing) = &existing {
-        let differences = differences(&sections, existing, &text)?;
-        if differences.is_empty() {
-            if options.dry_run {
-                print_document(&existing.text)?;
-            } else {
-                eprintln!("{} is up to date", target.label);
-            }
-            return Ok(());
+    let Some(existing) = &existing else {
+        validate_document(&target.label, &text)?;
+        return finish(&target, &text, options.dry_run);
+    };
+    let differences = differences(&sections, existing, &text)?;
+    let missing = sections
+        .iter()
+        .any(|section| !existing.table.contains_key(section.name()));
+    if differences.is_empty() && !missing {
+        if options.dry_run {
+            print_document(&existing.text)?;
+        } else {
+            eprintln!("{} is up to date", target.label);
         }
-        if !options.dry_run && !options.force {
-            return Err(Error::Repository(format!(
-                "cannot write {}: selected sections differ; pass --force to replace them\n{}",
-                target.label,
-                differences.join("\n")
-            )));
-        }
-    }
-    if options.dry_run {
-        print_document(&text)?;
         return Ok(());
     }
-    write_atomic(&target.path, &text)?;
+    if !differences.is_empty() && !options.dry_run && !options.force {
+        return Err(Error::Repository(format!(
+            "cannot write {}: selected sections differ; pass --force to replace them\n{}",
+            target.label,
+            differences.join("\n")
+        )));
+    }
+    let merged = merge(&sections, existing, &text)?;
+    validate_document(&target.label, &merged)?;
+    finish(&target, &merged, options.dry_run)
+}
+
+fn finish(target: &Target, text: &str, dry_run: bool) -> Result<(), Error> {
+    if dry_run {
+        print_document(text)?;
+        return Ok(());
+    }
+    write_atomic(&target.path, text)?;
     eprintln!("wrote {}", target.label);
     Ok(())
 }
@@ -321,16 +378,15 @@ fn differences(
         .map_err(|error| Error::Config(format!("generated config: {error}")))?;
     let mut differences = Vec::new();
     for section in sections {
-        let present = existing.table.contains_key(section.name());
-        if present && equal(*section, &existing.config, &generated) {
+        if !existing.table.contains_key(section.name())
+            || equal(*section, &existing.config, &generated)
+        {
             continue;
         }
-        let reason = if present {
-            "the existing section differs"
-        } else {
-            "the section is missing"
-        };
-        differences.push(format!("  {}: {reason}", section.name()));
+        differences.push(format!(
+            "  {}: the existing section differs",
+            section.name()
+        ));
     }
     Ok(differences)
 }
@@ -341,6 +397,155 @@ fn equal(section: Section, existing: &crate::Config, generated: &crate::Config) 
         Section::Changelog => existing.changelog == generated.changelog,
         Section::Version => existing.version == generated.version,
     }
+}
+
+fn merge(
+    sections: &[Section],
+    existing: &ExistingConfig,
+    generated: &str,
+) -> Result<String, Error> {
+    let generated_config = crate::Config::from_toml(generated)
+        .map_err(|error| Error::Config(format!("generated config: {error}")))?;
+    let generated: DocumentMut = generated
+        .parse::<DocumentMut>()
+        .map_err(|error| Error::Config(format!("generated config: {error}")))?;
+    let mut document = existing
+        .text
+        .parse::<DocumentMut>()
+        .map_err(|error| Error::Config(error.to_string()))?;
+    for section in sections {
+        let name = section.name();
+        let present = document.as_table().contains_key(name);
+        if present && equal(*section, &existing.config, &generated_config) {
+            continue;
+        }
+        let Some(source) = generated.as_table().get(name) else {
+            return Err(Error::Config(format!(
+                "generated config is missing [{name}]"
+            )));
+        };
+        let mut item = source.clone();
+        if present {
+            let Some(old) = document.as_table().get(name) else {
+                continue;
+            };
+            let existing_first = first_serialized_table(old, *section);
+            let position = existing_first.and_then(Table::position).unwrap_or(1);
+            if let Some(prefix) = existing_first.and_then(|table| table.decor().prefix().cloned())
+                && let Some(table) = first_fragment_table_mut(&mut item, *section)
+            {
+                table.decor_mut().set_prefix(prefix);
+            }
+            set_positions(&mut item, position);
+            if let Some(slot) = document.as_table_mut().get_mut(name) {
+                *slot = item;
+            }
+        } else {
+            let trailing = document.trailing().as_str().unwrap_or("").to_owned();
+            document.set_trailing("");
+            let rendered = document.to_string();
+            let retained = trailing.trim_end_matches(['\n', '\r']);
+            let prefix = if retained.trim().is_empty() {
+                if rendered.is_empty() {
+                    trailing
+                } else {
+                    "\n".to_owned()
+                }
+            } else {
+                format!("{retained}\n\n")
+            };
+            if let Some(table) = first_fragment_table_mut(&mut item, *section) {
+                table.decor_mut().set_prefix(prefix);
+            }
+            let position = max_position(&document).saturating_add(1);
+            set_positions(&mut item, position);
+            document.as_table_mut().insert(name, item);
+        }
+    }
+    let mut text = document.to_string();
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text.push('\n');
+    Ok(text)
+}
+
+/// Returns the table that serializes first: the explicit changelog table, else its first section.
+fn first_serialized_table(item: &Item, section: Section) -> Option<&Table> {
+    let table = item.as_table()?;
+    if section != Section::Changelog || !table.is_implicit() {
+        return Some(table);
+    }
+    table.get("sections")?.as_array_of_tables()?.get(0)
+}
+
+/// Returns a generated fragment's first table.
+fn first_fragment_table_mut(item: &mut Item, section: Section) -> Option<&mut Table> {
+    match section {
+        Section::Commit | Section::Version => item.as_table_mut(),
+        Section::Changelog => item
+            .as_table_mut()?
+            .get_mut("sections")?
+            .as_array_of_tables_mut()?
+            .get_mut(0),
+    }
+}
+
+fn set_positions(item: &mut Item, position: isize) {
+    match item {
+        Item::Table(table) => set_table_positions(table, position),
+        Item::ArrayOfTables(tables) => {
+            for table in tables.iter_mut() {
+                set_table_positions(table, position);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn set_table_positions(table: &mut Table, position: isize) {
+    table.set_position(Some(position));
+    for (_, item) in table.iter_mut() {
+        set_positions(item, position);
+    }
+}
+
+fn max_position(document: &DocumentMut) -> isize {
+    let mut max = 0;
+    for (_, item) in document.as_table() {
+        track_position(item, &mut max);
+    }
+    max
+}
+
+fn track_position(item: &Item, max: &mut isize) {
+    match item {
+        Item::Table(table) => {
+            if let Some(position) = table.position() {
+                *max = (*max).max(position);
+            }
+            for (_, item) in table {
+                track_position(item, max);
+            }
+        }
+        Item::ArrayOfTables(tables) => {
+            for table in tables {
+                if let Some(position) = table.position() {
+                    *max = (*max).max(position);
+                }
+                for (_, item) in table {
+                    track_position(item, max);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn validate_document(label: &str, text: &str) -> Result<(), Error> {
+    crate::Config::from_toml(text)
+        .map(|_| ())
+        .map_err(|error| Error::Config(format!("{label}: {error}")))
 }
 
 fn print_document(text: &str) -> Result<(), Error> {
