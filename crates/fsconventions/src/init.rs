@@ -21,6 +21,16 @@ pub enum Section {
     Version,
 }
 
+impl Section {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Changelog => "changelog",
+            Self::Version => "version",
+        }
+    }
+}
+
 /// Inputs for [`run`].
 pub struct Options<'a> {
     /// The working directory the repository and config are resolved from.
@@ -82,6 +92,12 @@ struct Target {
     path: PathBuf,
     label: String,
     root: PathBuf,
+}
+
+struct Existing {
+    text: String,
+    table: toml::Table,
+    config: crate::Config,
 }
 
 const ECOSYSTEMS: [Kind; 2] = [Kind::Cargo, Kind::Npm];
@@ -172,13 +188,7 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
             target.label
         )));
     }
-    if !options.dry_run && !options.force && target.path.symlink_metadata().is_ok() {
-        return Err(Error::Repository(format!(
-            "cannot write {}: it already exists; pass --force to overwrite",
-            target.label
-        )));
-    }
-
+    let existing = read_existing(&target)?;
     let (packages, cargo_workspaces, npm_workspaces) = if sections.contains(&Section::Version) {
         let scan = scan(&target.root)?;
         print_detected(&scan.candidates);
@@ -239,16 +249,91 @@ pub fn run(options: &Options<'_>) -> Result<(), Error> {
         &cargo_workspaces,
         &npm_workspaces,
     );
+    if let Some(existing) = &existing {
+        let differences = differences(&sections, existing, &text)?;
+        if differences.is_empty() {
+            if options.dry_run {
+                print_document(&existing.text)?;
+            } else {
+                eprintln!("{} is up to date", target.label);
+            }
+            return Ok(());
+        }
+        if !options.dry_run && !options.force {
+            return Err(Error::Repository(format!(
+                "cannot write {}: selected sections differ; pass --force to replace them\n{}",
+                target.label,
+                differences.join("\n")
+            )));
+        }
+    }
     if options.dry_run {
-        print!("{text}");
-        io::stdout().flush().map_err(|source| {
-            Error::Environment(format!("failed to write the config: {source}"))
-        })?;
+        print_document(&text)?;
         return Ok(());
     }
     write_atomic(&target.path, &text)?;
     eprintln!("wrote {}", target.label);
     Ok(())
+}
+
+fn read_existing(target: &Target) -> Result<Option<Existing>, Error> {
+    let text = match fs::read_to_string(&target.path) {
+        Ok(text) => text,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(Error::Environment(format!(
+                "failed to read `{}`: {source}",
+                target.path.display()
+            )));
+        }
+    };
+    let table: toml::Table = toml::from_str(&text)
+        .map_err(|error| Error::Config(format!("{}: {error}", target.label)))?;
+    let config = crate::Config::from_toml(&text)
+        .map_err(|error| Error::Config(format!("{}: {error}", target.label)))?;
+    Ok(Some(Existing {
+        text,
+        table,
+        config,
+    }))
+}
+
+fn differences(
+    sections: &[Section],
+    existing: &Existing,
+    generated: &str,
+) -> Result<Vec<String>, Error> {
+    let generated = crate::Config::from_toml(generated)
+        .map_err(|error| Error::Config(format!("generated config: {error}")))?;
+    let mut differences = Vec::new();
+    for section in sections {
+        let present = existing.table.contains_key(section.name());
+        if present && equal(*section, &existing.config, &generated) {
+            continue;
+        }
+        let reason = if present {
+            "the existing section differs"
+        } else {
+            "the section is missing"
+        };
+        differences.push(format!("  {}: {reason}", section.name()));
+    }
+    Ok(differences)
+}
+
+fn equal(section: Section, existing: &crate::Config, generated: &crate::Config) -> bool {
+    match section {
+        Section::Commit => existing.commit == generated.commit,
+        Section::Changelog => existing.changelog == generated.changelog,
+        Section::Version => existing.version == generated.version,
+    }
+}
+
+fn print_document(text: &str) -> Result<(), Error> {
+    print!("{text}");
+    io::stdout()
+        .flush()
+        .map_err(|source| Error::Environment(format!("failed to write the config: {source}")))
 }
 
 fn canonical(sections: &[Section]) -> Vec<Section> {
