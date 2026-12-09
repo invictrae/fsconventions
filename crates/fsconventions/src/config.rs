@@ -16,6 +16,16 @@ pub const DEFAULT_TYPES: [&str; 11] = [
     "build", "chore", "docs", "feat", "fix", "ops", "perf", "refactor", "revert", "style", "test",
 ];
 
+/// The six default Keep a Changelog sections and the commit types each collects.
+pub const DEFAULT_SECTIONS: [(&str, &[&str]); 6] = [
+    ("Added", &["feat"]),
+    ("Changed", &["perf", "refactor"]),
+    ("Deprecated", &[]),
+    ("Removed", &[]),
+    ("Fixed", &["fix"]),
+    ("Security", &[]),
+];
+
 const TOP_LEVEL_KEYS: [&str; 3] = ["commit", "changelog", "version"];
 const COMMIT_KEYS: [&str; 8] = [
     "types",
