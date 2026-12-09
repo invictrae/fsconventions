@@ -29,6 +29,13 @@ Options:
   -V                       Print the tool version
 ";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diagnostics {
+    Quiet,
+    Normal,
+    Verbose,
+}
+
 struct Options {
     package: Option<String>,
     version: Option<Version>,
@@ -38,7 +45,7 @@ struct Options {
     with: Vec<init::Section>,
     force: bool,
     dry_run: bool,
-    quiet: bool,
+    diagnostics: Diagnostics,
 }
 
 enum Invocation {
@@ -96,11 +103,11 @@ fn run() -> Result<u8, CliError> {
     )
     .map_err(|error| section_error(&error))?;
 
-    if !rendered.linked && !options.quiet {
+    if !rendered.linked && options.diagnostics != Diagnostics::Quiet {
         eprintln!("note: no usable `origin` remote; links omitted");
     }
     if rendered.text.is_empty() {
-        if !options.quiet {
+        if options.diagnostics != Diagnostics::Quiet {
             eprintln!("note: nothing to render");
         }
         return Ok(0);
@@ -162,7 +169,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
         with: Vec::new(),
         force: false,
         dry_run: false,
-        quiet: false,
+        diagnostics: Diagnostics::Normal,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -207,8 +214,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
             }
             "--force" => options.force = true,
             "--dry-run" => options.dry_run = true,
-            "-q" | "--quiet" => options.quiet = true,
-            "-v" | "--verbose" => {}
+            "-q" | "--quiet" => options.diagnostics = Diagnostics::Quiet,
+            "-v" | "--verbose" => options.diagnostics = Diagnostics::Verbose,
             _ => {
                 if let Some(value) = arg.strip_prefix("--package=") {
                     options.package = Some(value.to_owned());
