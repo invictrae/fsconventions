@@ -10,7 +10,13 @@ A modular suite of Rust tools for software conventions.
 
 ## Getting started
 
-Run `fsversion --init` once. It detects Cargo and npm packages and writes a `conventions.toml` with version targets, plus lockfile rules and dependents sections when it finds them.
+Every tool can generate `conventions.toml` with `--init`, writing the sections it reads by default:
+
+- `fscommit --init` writes `[commit]`.
+- `fschangelog --init` writes the changelog sections and `[version]`.
+- `fsversion --init` writes all three.
+
+`--with commit`, `--with changelog`, and `--with version` add sections, so any tool can prepare the file for the others; `--with all` writes every section. An existing file is merged section by section: a matching section is left untouched, and a differing one is refused unless `--force`, which replaces only the differing sections. `--init --dry-run` prints the merged document without writing it. `fsversion --init` detects Cargo and npm packages and fills in version targets, plus lockfile rules and dependents sections when it finds them.
 
 ```sh
 fsversion --init
@@ -18,7 +24,7 @@ fsversion --package api --dry-run
 fsversion --package api --changelog --commit --tag
 ```
 
-`--init --dry-run` prints the file without writing it. `--init --force` replaces an existing file. If detection misses your layout, declare the package and target by hand using the examples below.
+If detection misses your layout, declare the package and target by hand using the examples below.
 
 `fsversion` reads the nearest `conventions.toml` from the current directory up to the repository root. `--config PATH` uses a specific file.
 
