@@ -1,3 +1,24 @@
+## [0.2.0](https://github.com/invictrae/fsconventions/compare/fsconventions-v0.1.1...fsconventions-v0.2.0) - 2026-12-09
+
+### Added
+
+- **init:** merge selected sections into an existing config ([`317a174`](https://github.com/invictrae/fsconventions/commit/317a174b58d0572510fefd12e921596c5e8645d1))
+- **init:** compare an existing config before writing ([`c8659fa`](https://github.com/invictrae/fsconventions/commit/c8659fa087a7dbe2ecf53e128ddc8715bca71bf8))
+- **init:** render sections and compose the fresh config ([`d7f1e87`](https://github.com/invictrae/fsconventions/commit/d7f1e87b93e6abe25c96c5f91282f63530fa61c8))
+- export the shared changelog defaults ([`7b14ae2`](https://github.com/invictrae/fsconventions/commit/7b14ae2439743cd19d17f312aaa042efdc1a73c4))
+- define the default changelog sections once ([`c713a3e`](https://github.com/invictrae/fsconventions/commit/c713a3e284942618446df9dd206f9a35097053d2))
+
+### Changed
+
+- export only the shared section defaults ([`cd0290e`](https://github.com/invictrae/fsconventions/commit/cd0290e9d34fa097772ba355e7ac4c0b1a19ebce))
+- build the shared init scan result in one expression ([`6531e90`](https://github.com/invictrae/fsconventions/commit/6531e90ffd260b7878cee9557022274e44b4fe10))
+- move the config generator into the shared library ([`22cc475`](https://github.com/invictrae/fsconventions/commit/22cc4753741669ddd5b2a3ded5c751bfd1f59238))
+
+### Fixed
+
+- **init:** reject an unreadable existing config ([`37cf9f5`](https://github.com/invictrae/fsconventions/commit/37cf9f5084711b44c295368362355b32da0c077e))
+- **init:** keep an empty section selection header-only ([`c3df565`](https://github.com/invictrae/fsconventions/commit/c3df565c5f94e2c0857b3a3b4eb4301b50946203))
+
 ## [0.1.1](https://github.com/invictrae/fsconventions/compare/fsconventions-v0.1.0...fsconventions-v0.1.1) - 2026-12-04
 
 ### Fixed
