@@ -790,8 +790,11 @@ fn fresh(
         .map(|section| render(*section, candidates, root, cargo_workspaces, npm_workspaces))
         .collect();
     let mut text = String::from(HEADER);
-    text.push_str("\n\n");
-    text.push_str(&fragments.join("\n"));
+    text.push('\n');
+    if !fragments.is_empty() {
+        text.push('\n');
+        text.push_str(&fragments.join("\n"));
+    }
     text
 }
 
@@ -1006,6 +1009,7 @@ mod tests {
     fn a_commit_fragment_parses_as_the_default_commit_config() {
         let text = rendered(Section::Commit);
         let parsed = crate::Config::from_toml(&text).unwrap();
+        assert_eq!(parsed.commit, crate::CommitConfig::default());
         assert_eq!(
             parsed.commit.types,
             [
@@ -1088,6 +1092,12 @@ mod tests {
         assert!(text.ends_with('\n'), "{text}");
         assert!(!text.ends_with("\n\n"), "{text}");
         crate::Config::from_toml(&text).unwrap();
+    }
+
+    #[test]
+    fn an_empty_selection_writes_only_the_header() {
+        let text = fresh(&[], &[], Path::new(""), &HashSet::new(), &HashSet::new());
+        assert_eq!(text, format!("{HEADER}\n"));
     }
 
     #[test]
