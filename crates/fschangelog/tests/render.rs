@@ -351,6 +351,13 @@ fn the_shared_default_sections_render_all_six_in_order() {
     assert_eq!(titles, shared);
     assert_eq!(
         titles,
-        ["Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"]
+        [
+            "Added",
+            "Changed",
+            "Deprecated",
+            "Removed",
+            "Fixed",
+            "Security"
+        ]
     );
 }

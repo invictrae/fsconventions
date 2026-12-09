@@ -787,15 +787,7 @@ fn fresh(
 ) -> String {
     let fragments: Vec<String> = canonical(sections)
         .iter()
-        .map(|section| {
-            render(
-                *section,
-                candidates,
-                root,
-                cargo_workspaces,
-                npm_workspaces,
-            )
-        })
+        .map(|section| render(*section, candidates, root, cargo_workspaces, npm_workspaces))
         .collect();
     let mut text = String::from(HEADER);
     text.push_str("\n\n");
@@ -897,7 +889,6 @@ fn render_version(
     }
     text
 }
-
 
 fn push_target(text: &mut String, path: &Path, format: &str, key: &str) {
     text.push_str("\n[[version.packages.files]]\npath = ");
