@@ -57,10 +57,15 @@ fn cargo_package(root: &Path) -> std::io::Result<()> {
     )
 }
 
-fn generate(root: &Path, args: &[&str]) -> String {
-    let output = run(root, args).unwrap();
-    assert_eq!(code(&output), 0, "{args:?}: {}", stderr(&output));
-    target(root).unwrap()
+fn generate(root: &Path, args: &[&str]) -> std::io::Result<String> {
+    let output = run(root, args)?;
+    if code(&output) != 0 {
+        return Err(std::io::Error::other(format!(
+            "{args:?}: {}",
+            stderr(&output)
+        )));
+    }
+    target(root)
 }
 
 #[test]
@@ -164,7 +169,7 @@ fn nothing_detected_writes_nothing() {
 fn with_commit_adds_commit_and_with_all_writes_all_three() {
     let commit = worktree().unwrap();
     cargo_package(commit.path()).unwrap();
-    let with_commit = generate(commit.path(), &["--init", "--with", "commit"]);
+    let with_commit = generate(commit.path(), &["--init", "--with", "commit"]).unwrap();
     assert!(with_commit.contains("[commit]\n"), "{with_commit}");
     assert!(
         with_commit.contains("[[changelog.sections]]"),
@@ -174,7 +179,7 @@ fn with_commit_adds_commit_and_with_all_writes_all_three() {
 
     let all = worktree().unwrap();
     cargo_package(all.path()).unwrap();
-    let with_all = generate(all.path(), &["--init", "--with", "all"]);
+    let with_all = generate(all.path(), &["--init", "--with", "all"]).unwrap();
     assert!(with_all.contains("[commit]\n"), "{with_all}");
     assert!(with_all.contains("[[changelog.sections]]"), "{with_all}");
     assert!(with_all.contains("[version]\n"), "{with_all}");
@@ -251,7 +256,7 @@ fn every_with_form_writes_sections_in_canonical_order() {
         let directory = worktree().unwrap();
         cargo_package(directory.path()).unwrap();
 
-        let text = generate(directory.path(), args);
+        let text = generate(directory.path(), args).unwrap();
         assert_eq!(text.matches("[commit]").count(), 1, "{args:?}: {text}");
         let commit = text.find("[commit]").unwrap();
         let changelog = text.find("[[changelog.sections]]").unwrap();
@@ -297,7 +302,7 @@ fn with_errors_exit_two() {
 fn a_matching_config_is_up_to_date_and_left_byte_identical() {
     let directory = worktree().unwrap();
     cargo_package(directory.path()).unwrap();
-    let first = generate(directory.path(), &["--init"]);
+    let first = generate(directory.path(), &["--init"]).unwrap();
 
     let output = run(directory.path(), &["--init"]).unwrap();
     assert_eq!(code(&output), 0, "{}", stderr(&output));
@@ -314,7 +319,7 @@ fn a_matching_config_is_up_to_date_and_left_byte_identical() {
 fn a_differing_section_is_refused_unless_forced() {
     let directory = worktree().unwrap();
     cargo_package(directory.path()).unwrap();
-    let first = generate(directory.path(), &["--init", "--with", "commit"]);
+    let first = generate(directory.path(), &["--init", "--with", "commit"]).unwrap();
     let before = first
         .replacen(
             "[[changelog.sections]]",
@@ -376,7 +381,7 @@ fn a_differing_section_is_refused_unless_forced() {
 fn dry_run_prints_the_merged_preview_and_writes_nothing() {
     let matching = worktree().unwrap();
     cargo_package(matching.path()).unwrap();
-    let first = generate(matching.path(), &["--init"]);
+    let first = generate(matching.path(), &["--init"]).unwrap();
     let output = run(matching.path(), &["--init", "--dry-run"]).unwrap();
     assert_eq!(code(&output), 0, "{}", stderr(&output));
     assert_eq!(stdout(&output), first);
@@ -385,7 +390,7 @@ fn dry_run_prints_the_merged_preview_and_writes_nothing() {
 
     let differing = worktree().unwrap();
     cargo_package(differing.path()).unwrap();
-    let first = generate(differing.path(), &["--init"]);
+    let first = generate(differing.path(), &["--init"]).unwrap();
     let before = first.replace("tag = true\n", "tag = false\n");
     fs::write(differing.path().join("conventions.toml"), &before).unwrap();
 
