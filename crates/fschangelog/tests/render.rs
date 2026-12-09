@@ -336,3 +336,21 @@ path = "crates/web"
     assert!(rendered.text.contains("serve JSON"), "{}", rendered.text);
     assert!(!rendered.text.contains("serve YAML"), "{}", rendered.text);
 }
+
+#[test]
+fn the_shared_default_sections_render_all_six_in_order() {
+    let sections = fschangelog::changelog::sections(&[], &Config::default().changelog);
+    let titles: Vec<&str> = sections
+        .iter()
+        .map(|section| section.title.as_str())
+        .collect();
+    let shared: Vec<&str> = fsconventions::DEFAULT_SECTIONS
+        .iter()
+        .map(|(title, _)| *title)
+        .collect();
+    assert_eq!(titles, shared);
+    assert_eq!(
+        titles,
+        ["Added", "Changed", "Deprecated", "Removed", "Fixed", "Security"]
+    );
+}
