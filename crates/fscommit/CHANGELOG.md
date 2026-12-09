@@ -1,3 +1,9 @@
+## [0.2.0](https://github.com/invictrae/fsconventions/compare/fscommit-v0.1.2...fscommit-v0.2.0) - 2026-12-09
+
+### Added
+
+- **init:** add init to fscommit ([`6f4ecac`](https://github.com/invictrae/fsconventions/commit/6f4ecaca1533b81e7d832710c82753c595b0d8b3))
+
 ## [0.1.2](https://github.com/invictrae/fsconventions/compare/fscommit-v0.1.1...fscommit-v0.1.2) - 2026-12-04
 
 ### Fixed
