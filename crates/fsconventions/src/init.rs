@@ -1200,6 +1200,23 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_tag_template_matches_the_zero_package_template() {
+        let text = "[version]\nfirst-version = \"0.1.0\"\n";
+        let table: toml::Table = toml::from_str(text).unwrap();
+        let config = crate::Config::from_toml(text).unwrap();
+        let existing = ExistingConfig {
+            text: text.to_owned(),
+            table,
+            config,
+        };
+        let generated = rendered(Section::Version);
+        assert_eq!(
+            differences(&[Section::Version], &existing, &generated).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
     fn an_empty_selection_accepts_the_detected_set() {
         assert_eq!(
             parse_selection("\n", &[Kind::Cargo, Kind::Npm])
