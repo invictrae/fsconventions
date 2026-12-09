@@ -1,10 +1,11 @@
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fscommit::lint;
+use fsconventions::init;
 
 const HELP: &str = "\
 Lint a commit message against Conventional Commits.
@@ -15,6 +16,10 @@ Options:
   -m, --message <MESSAGE>  Validate the given message
       --edit <FILE>        Validate a message file, stripping git template noise
       --config <PATH>      Load this config instead of walking up from the cwd
+      --init               Write or merge a conventions.toml (profile: commit)
+      --with <SECTIONS>    Add sections; comma-separated, repeatable, or all
+      --force              Replace differing sections (with --init)
+      --dry-run            Print the merged config instead of writing it (with --init)
   -q, --quiet              Suppress non-error diagnostics
   -v, --verbose            Print extra detail
       --color <WHEN>       auto, always, or never
@@ -26,6 +31,10 @@ struct Options {
     message: Option<String>,
     edit: Option<PathBuf>,
     config: Option<PathBuf>,
+    init: bool,
+    with: Vec<init::Section>,
+    force: bool,
+    dry_run: bool,
 }
 
 enum Invocation {
@@ -66,6 +75,9 @@ fn run() -> Result<u8, CliError> {
         code: 3,
         message: format!("failed to read the working directory: {source}"),
     })?;
+    if options.init {
+        return run_init(&cwd, &options);
+    }
     let loaded = fsconventions::load(&cwd, options.config.as_deref())
         .map_err(|error| config_error(&error))?;
 
@@ -110,11 +122,32 @@ fn run() -> Result<u8, CliError> {
     Ok(1)
 }
 
+fn run_init(cwd: &Path, options: &Options) -> Result<u8, CliError> {
+    let mut sections = vec![init::Section::Commit];
+    sections.extend(&options.with);
+    init::run(&init::Options {
+        cwd,
+        config: options.config.as_deref(),
+        sections,
+        force: options.force,
+        dry_run: options.dry_run,
+    })
+    .map_err(|error| CliError {
+        code: error.code(),
+        message: error.to_string(),
+    })
+    .map(|()| 0)
+}
+
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliError> {
     let mut options = Options {
         message: None,
         edit: None,
         config: None,
+        init: false,
+        with: Vec::new(),
+        force: false,
+        dry_run: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -144,6 +177,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
                     .ok_or_else(|| invocation_error("--color requires a value"))?;
                 check_color(&value)?;
             }
+            "--init" => options.init = true,
+            "--with" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| invocation_error("--with requires a value"))?;
+                options.with.extend(parse_with(&value)?);
+            }
+            "--force" => options.force = true,
+            "--dry-run" => options.dry_run = true,
             "-q" | "--quiet" | "-v" | "--verbose" => {}
             _ => {
                 if let Some(value) = arg.strip_prefix("--message=") {
@@ -152,6 +194,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
                     set_edit(&mut options, PathBuf::from(value))?;
                 } else if let Some(value) = arg.strip_prefix("--config=") {
                     options.config = Some(PathBuf::from(value));
+                } else if let Some(value) = arg.strip_prefix("--with=") {
+                    options.with.extend(parse_with(value)?);
                 } else if let Some(value) = arg.strip_prefix("--color=") {
                     check_color(value)?;
                 } else if arg.starts_with('-') {
@@ -162,7 +206,38 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Invocation, CliE
             }
         }
     }
+    if options.init {
+        if let Some(flag) = init_conflict(&options) {
+            return Err(invocation_error(format!(
+                "--init cannot be combined with {flag}"
+            )));
+        }
+    } else {
+        if options.force {
+            return Err(invocation_error("--force requires --init"));
+        }
+        if !options.with.is_empty() {
+            return Err(invocation_error("--with requires --init"));
+        }
+        if options.dry_run {
+            return Err(invocation_error("--dry-run requires --init"));
+        }
+    }
     Ok(Invocation::Run(options))
+}
+
+const fn init_conflict(options: &Options) -> Option<&'static str> {
+    if options.message.is_some() {
+        Some("--message")
+    } else if options.edit.is_some() {
+        Some("--edit")
+    } else {
+        None
+    }
+}
+
+fn parse_with(value: &str) -> Result<Vec<init::Section>, CliError> {
+    init::parse_sections(value).map_err(|error| invocation_error(error.to_string()))
 }
 
 fn check_color(value: &str) -> Result<(), CliError> {
