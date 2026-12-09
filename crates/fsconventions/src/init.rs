@@ -1013,7 +1013,7 @@ mod tests {
                 "style", "test",
             ]
         );
-        assert!(parsed.commit.scopes.is_empty());
+        assert_eq!(parsed.commit.scopes, Vec::<String>::new());
         assert_eq!(parsed.commit.header_length, 100);
         assert_eq!(parsed.commit.body_line_length, 100);
         assert_eq!(parsed.commit.footer_line_length, 100);
@@ -1062,7 +1062,7 @@ mod tests {
         assert!(!text.contains("type-bumps"));
         assert!(!text.contains("[[version.packages]]"));
         let parsed = crate::Config::from_toml(&text).unwrap();
-        assert!(parsed.version.packages.is_empty());
+        assert_eq!(parsed.version.packages, Vec::new());
         assert_eq!(parsed.version.tag_template, "v{version}");
     }
 
