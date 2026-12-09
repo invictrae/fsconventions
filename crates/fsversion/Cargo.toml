@@ -1,6 +1,6 @@
 [package]
 name = "fsversion"
-version = "0.1.1"
+version = "0.2.0"
 description = "Computes the next version and releases one package."
 readme = "README.md"
 keywords = ["versioning", "semver", "release", "conventional-commits", "git"]

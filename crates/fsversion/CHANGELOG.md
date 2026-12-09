@@ -1,3 +1,17 @@
+## [0.2.0](https://github.com/invictrae/fsconventions/compare/fsversion-v0.1.1...fsversion-v0.2.0) - 2026-12-09
+
+### Added
+
+- **init:** merge selected sections into an existing config ([`317a174`](https://github.com/invictrae/fsconventions/commit/317a174b58d0572510fefd12e921596c5e8645d1))
+
+### Changed
+
+- **BREAKING** **fsversion:** generate the config with the shared module ([`7463823`](https://github.com/invictrae/fsconventions/commit/746382397b0b90c5560a873a3db9c10741fae926))
+
+### Fixed
+
+- commit in the shared index test and update yanked serde ([`7a61a6d`](https://github.com/invictrae/fsconventions/commit/7a61a6d3d88da0293e95e4bb1a4a97d2f097bab2))
+
 ## [0.1.1](https://github.com/invictrae/fsconventions/compare/fsversion-v0.1.0...fsversion-v0.1.1) - 2026-12-04
 
 ### Fixed
