@@ -176,13 +176,13 @@ fn a_second_run_makes_no_writes() {
 fn a_shared_repository_index_gets_group_permissions() {
     use std::os::unix::fs::PermissionsExt;
 
-    let fixture = cargo_repository().unwrap();
+    let fixture = with_identity(cargo_repository().unwrap()).unwrap();
     let config = fixture.path().join(".git/config");
     let mut text = fs::read_to_string(&config).unwrap_or_default();
     text.push_str("\n[core]\n\tsharedRepository = group\n");
     fs::write(&config, text).unwrap();
 
-    let output = run(fixture.path(), &[]).unwrap();
+    let output = run(fixture.path(), &["--commit"]).unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
 
     let mode = fs::metadata(fixture.path().join(".git/index"))
