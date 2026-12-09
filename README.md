@@ -16,7 +16,7 @@ Every tool can generate `conventions.toml` with `--init`, writing the sections i
 - `fschangelog --init` writes the changelog sections and `[version]`.
 - `fsversion --init` writes all three.
 
-`--with commit`, `--with changelog`, and `--with version` add sections, so any tool can prepare the file for the others; `--with all` writes every section. An existing file is merged section by section: a matching section is left untouched, and a differing one is refused unless `--force`, which replaces only the differing sections. `--init --dry-run` prints the merged document without writing it. `fsversion --init` detects Cargo and npm packages and fills in version targets, plus lockfile rules and dependents sections when it finds them.
+`--with commit`, `--with changelog`, and `--with version` add sections, so any tool can prepare the file for the others; `--with all` writes every section. An existing file is merged section by section: a matching section is left untouched, and a differing one is refused unless `--force`, which replaces only the differing sections. `--init --dry-run` prints the merged document without writing it. When the version section is selected, init detects Cargo and npm packages and fills in version targets, plus lockfile rules and dependents sections when it finds them; if no package is detected and no ecosystem is entered, it writes nothing.
 
 ```sh
 fsversion --init
