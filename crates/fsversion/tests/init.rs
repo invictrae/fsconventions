@@ -744,6 +744,53 @@ fn an_invalid_existing_config_exits_two_and_force_does_not_bypass_it() {
 }
 
 #[test]
+fn a_non_utf8_existing_config_exits_two_and_is_not_overwritten() {
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let bytes = [0xff, 0xfe, 0x00, 0x01];
+    let path = fixture.path().join("conventions.toml");
+    fs::write(&path, bytes).unwrap();
+
+    for args in [&["--init"][..], &["--init", "--force"][..]] {
+        let output = run(fixture.path(), args).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        let diagnostics = stderr(&output);
+        assert!(diagnostics.contains("conventions.toml"), "{diagnostics}");
+        assert!(diagnostics.contains("not valid UTF-8"), "{diagnostics}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_config_symlink_is_not_replaced() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = common::Fixture::init().unwrap();
+    write_root_package(&fixture).unwrap();
+    let link = fixture.path().join("conventions.toml");
+    let missing = fixture.path().join("missing.toml");
+    symlink(&missing, &link).unwrap();
+
+    for args in [&["--init"][..], &["--init", "--force"][..]] {
+        let output = run(fixture.path(), args).unwrap();
+        assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("link whose target does not exist"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing.exists());
+    }
+}
+
+#[test]
 fn a_differing_existing_config_is_refused_and_names_every_section() {
     let fixture = common::Fixture::init().unwrap();
     write_root_package(&fixture).unwrap();
